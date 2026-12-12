@@ -114,7 +114,13 @@ class StructuredLogger(logging.Logger):
         self._log_structured(logging.DEBUG, msg, args, **kwargs)
 
 
-def _is_production_environment() -> bool:
+def is_production_environment() -> bool:
+    """Return True for production-like deployments.
+
+    ``APP_ENVIRONMENT=production``/``prod`` marks production explicitly. Any
+    Railway deployment also counts, because Railway always sets
+    ``RAILWAY_ENVIRONMENT``/``RAILWAY_ENVIRONMENT_NAME`` on its services.
+    """
     app_environment = os.getenv("APP_ENVIRONMENT", "").strip().lower()
     if app_environment in {"production", "prod"}:
         return True
@@ -130,7 +136,7 @@ def setup_logging():
 
     logger = logging.getLogger("story_app")
     logger.setLevel(logging.DEBUG)  # Keep logger level at DEBUG to capture all logs
-    is_production = _is_production_environment()
+    is_production = is_production_environment()
 
     try:
         # Console handler - show INFO and above in console to reduce verbosity

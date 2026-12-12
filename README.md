@@ -144,7 +144,7 @@ summary experience.
 | `SUPABASE_URL` | Yes | Supabase project URL for storage, browser clients, and Auth verification. |
 | `SUPABASE_ANON_KEY` | Yes | Publishable (`sb_publishable_...`) API key for browser login and backend Auth verification. Legacy `anon` keys remain supported during migration. |
 | `SUPABASE_SERVICE_KEY` | Yes | Server-only secret (`sb_secret_...`) API key for adventures, telemetry, and feedback storage. Legacy `service_role` keys remain supported during migration. |
-| `APP_ENVIRONMENT` | Recommended | Environment label for telemetry and logging. Set to `production`/`prod` to omit LLM bodies from rotating logs. |
+| `APP_ENVIRONMENT` | Recommended | Environment label for telemetry and logging. Set to `production`/`prod` to omit LLM bodies from rotating logs and hide `/openapi.json`, `/docs` and `/redoc`. Any Railway deployment (`RAILWAY_ENVIRONMENT` set) is treated as production too. |
 | `OPENAI_API_KEY` | Yes | GPT-5.6 Luna story and image-scene text generation. |
 | `ALLOWED_HOSTS` | Optional | Comma-separated host allowlist for `TrustedHostMiddleware`. |
 | `PROXY_TRUSTED_HOSTS` | Optional | Comma-separated trusted proxy hosts for proxy-header handling. |
