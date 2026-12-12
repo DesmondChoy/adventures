@@ -8,7 +8,7 @@ from app.routers import (
     feedback_router,
     client_telemetry_router,
 )
-from app.utils.logging_config import setup_logging
+from app.utils.logging_config import is_production_environment, setup_logging
 from app.middleware import get_middleware_stack
 from app.services.state_storage_service import StateStorageService
 from slowapi.errors import RateLimitExceeded
@@ -79,11 +79,19 @@ async def lifespan(app: FastAPI):
         logger.info("Cleanup task cancelled")
 
 
+def api_docs_settings(is_production: bool) -> dict[str, str | None]:
+    """Hide the OpenAPI schema and docs UIs in production; keep them locally."""
+    if is_production:
+        return {"openapi_url": None, "docs_url": None, "redoc_url": None}
+    return {"openapi_url": "/openapi.json", "docs_url": "/docs", "redoc_url": "/redoc"}
+
+
 # Initialize FastAPI with middleware stack
 app = FastAPI(
     title="Learning Odyssey",
     lifespan=lifespan,
     middleware=get_middleware_stack(),
+    **api_docs_settings(is_production_environment()),
 )
 
 # Set up rate limiting
