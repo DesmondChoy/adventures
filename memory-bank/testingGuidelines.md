@@ -69,7 +69,17 @@ Install Node dependencies once with `npm install`, then use:
 The deterministic suite covers the selection flow, ten mocked chapters,
 Memory Lane handoff, transition clearing, sticky reader progress, context
 ticker behavior, and focused carousel regressions. Pull requests run Chromium;
-scheduled and manual workflows add WebKit/mobile and macOS visual snapshots.
+scheduled and manual workflows add WebKit/mobile and compare the carousel
+screenshots in Chromium on Ubuntu 24.04.
+
+To refresh CI baselines, use Ubuntu 24.04 with `npm ci` and
+`npx playwright install --with-deps chromium`. Run
+`npm run test:visual:carousel:update` once, then review the six `*-linux.png`
+files for both carousels on desktop, mobile, and mobile after rotation.
+The Linux visual test orders cards by category or topic before initialization
+so filesystem ordering cannot change which artwork is compared.
+Run `npm run test:visual:carousel` without updating to verify the comparisons.
+Keep the separate `*-darwin.png` files for local macOS runs.
 
 ## Live Release Journey
 

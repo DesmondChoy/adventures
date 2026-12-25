@@ -34,6 +34,20 @@ test('@visual category and lesson carousels render correctly on desktop and mobi
   page,
 }) => {
   await installFakeSupabase(page);
+  await page.clock.install();
+  // The loaders enumerate files in filesystem order. Stabilize the Linux
+  // snapshots before the app positions the cards, preserving the macOS order.
+  if (process.platform === 'linux') {
+    await page.addInitScript(() => {
+      document.addEventListener('DOMContentLoaded', () => {
+        for (const carousel of document.querySelectorAll('.carousel')) {
+          const cards = Array.from(carousel.querySelectorAll<HTMLElement>('.carousel-card'));
+          const key = (card: HTMLElement) => card.dataset.category ?? card.dataset.topic ?? '';
+          carousel.append(...cards.sort((a, b) => key(a).localeCompare(key(b))));
+        }
+      });
+    });
+  }
   await ensureSelectionPage(page);
   await waitForCarousel(page, 'categoryCarousel');
   await disableMotion(page);
@@ -57,10 +71,13 @@ test('@visual category and lesson carousels render correctly on desktop and mobi
   );
   const continueButton = page.locator('#category-continue-btn');
   await expect(continueButton).toBeEnabled();
+  // The lesson carousel measures its card width when the screen opens.
+  await page.setViewportSize(DESKTOP_VIEWPORT);
   await continueButton.click();
   await waitForCarousel(page, 'lessonCarousel');
+  // Let uiManager's delayed reposition measure desktop cards before resizing.
+  await page.clock.runFor(100);
 
-  await page.setViewportSize(DESKTOP_VIEWPORT);
   await expectCarouselScreenshot(page, 'lessonTopicScreen', 'lesson-desktop.png');
 
   await page.setViewportSize(MOBILE_VIEWPORT);

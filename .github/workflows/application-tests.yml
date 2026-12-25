@@ -154,7 +154,7 @@ jobs:
 
   carousel-visual-regression:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     env:
       SECRET_KEY: browser-test-secret
       SUPABASE_URL: http://127.0.0.1:54321
@@ -186,7 +186,7 @@ jobs:
         run: npm ci
 
       - name: Install Chromium
-        run: npx playwright install chromium
+        run: npx playwright install --with-deps chromium
 
       - name: Run carousel visual regressions
         run: npm run test:visual:carousel
