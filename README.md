@@ -190,7 +190,11 @@ repo root on `PYTHONPATH`.
 | Audit a completed live E2E run in Supabase | `.venv/bin/python tools/audit_e2e_supabase.py --state-id <uuid>` |
 
 Pull requests run the deterministic Chromium browser suite. Scheduled and
-manual CI runs add WebKit/mobile coverage and the macOS carousel snapshots.
+manual CI runs add WebKit/mobile coverage and compare six carousel screenshots
+in Chromium on Ubuntu 24.04. Local macOS runs use separate Darwin baselines.
+See [browser testing](memory-bank/testingGuidelines.md#browser-regression)
+for how to refresh the screenshots.
+
 For release validation, follow the
 [live release journey](memory-bank/testingGuidelines.md#live-release-journey):
 run the automated preflight first, complete the real 10-chapter journey and Memory Lane
