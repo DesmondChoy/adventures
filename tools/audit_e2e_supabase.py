@@ -14,9 +14,9 @@ from dotenv import load_dotenv
 
 from supabase import Client, create_client
 
-PLACEHOLDER_TITLE = re.compile(
+PLACEHOLDER_RECAP = re.compile(
     r"(?:chapter\s+\d+|adventure chapter|chapter summary|"
-    r"summary not available|a scene from the story)",
+    r"(?:chapter )?summary not available|a scene from the story)",
     re.IGNORECASE,
 )
 REQUIRED_EVENT_NAMES = (
@@ -25,6 +25,15 @@ REQUIRED_EVENT_NAMES = (
     "choice_made",
     "summary_viewed",
 )
+
+
+def _text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _has_recap_text(value: object) -> bool:
+    text = _text(value)
+    return bool(text) and PLACEHOLDER_RECAP.fullmatch(text) is None
 
 
 @dataclass(frozen=True)
@@ -117,8 +126,8 @@ def audit_records(
             "The final persisted entry is not the summary chapter.",
         )
     require(
-        all(bool(str(chapter.get("content", "")).strip()) for chapter in chapters),
-        "At least one persisted chapter has empty content.",
+        all(_text(chapter.get("content")) for chapter in chapters),
+        "At least one persisted chapter lacks text content.",
     )
 
     metadata = state.get("metadata") or {}
@@ -137,24 +146,20 @@ def audit_records(
     )
     if isinstance(summaries, list):
         require(
-            all(bool(str(summary).strip()) for summary in summaries),
-            "At least one persisted chapter summary is empty.",
+            all(_has_recap_text(summary) for summary in summaries),
+            "At least one persisted chapter summary is empty or generic.",
         )
     require(
         isinstance(titles, list) and len(titles) == expected_story_length,
         "Exactly 10 summary titles were not persisted.",
     )
     if isinstance(titles, list):
-        normalized_titles = [str(title).strip() for title in titles]
         require(
-            all(
-                title and not PLACEHOLDER_TITLE.fullmatch(title)
-                for title in normalized_titles
-            ),
+            all(_has_recap_text(title) for title in titles),
             "At least one persisted summary title is empty or generic.",
         )
         require(
-            len(set(normalized_titles)) == expected_story_length,
+            len({_text(title) for title in titles}) == expected_story_length,
             "Persisted summary titles are not unique.",
         )
 
@@ -172,12 +177,12 @@ def audit_records(
         for chapter in lesson_chapters
         if isinstance(chapter.get("question"), dict)
         and isinstance(chapter.get("response"), dict)
-        and bool(str(chapter["response"].get("chosen_answer", "")).strip())
+        and _text(chapter["response"].get("chosen_answer"))
         and isinstance(chapter["response"].get("is_correct"), bool)
     ]
     require(
         len(answered_lessons) == expected_lesson_count,
-        "All three persisted lesson chapters do not contain a question and answer.",
+        f"Expected {expected_lesson_count} answered lessons but found {len(answered_lessons)}.",
     )
 
     counts = Counter(str(event.get("event_name")) for event in events)

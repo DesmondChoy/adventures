@@ -82,26 +82,7 @@ async def test_state_comparison() -> None:
 
 
 async def test_save_and_load(tmp_path: Path) -> None:
-    """Test saving and loading a state"""
-    logger.info("Testing save and load")
-
-    # Save to a temporary file
     temp_file = tmp_path / "test_state.json"
-    await generate_test_state(use_mock=True, output_file=str(temp_file))
+    generated = await generate_test_state(use_mock=True, output_file=str(temp_file))
 
-    # Load the state
-    loaded_state = load_state_from_file(str(temp_file))
-
-    # Compare the loaded state with a new mock state
-    differences = compare_state_structures(
-        loaded_state,
-        await generate_test_state(use_mock=True),
-        ignore_fields=["run_id", "timestamp"],
-    )
-
-    # There should be minimal structural differences
-    logger.info(f"Found {len(differences)} structural differences after save/load")
-    for diff in differences:
-        logger.info(f"  - {diff}")
-
-    logger.info("Save and load test passed")
+    assert load_state_from_file(str(temp_file)) == generated

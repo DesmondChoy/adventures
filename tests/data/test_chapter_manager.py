@@ -1,35 +1,25 @@
-from app.services.chapter_manager import ChapterManager, load_story_data
+import pytest
+
+from app.models.story import ChapterType
+from app.services.chapter_manager import ChapterManager
 
 
-def test_chapter_manager():
-    # Test loading story data
-    story_data = load_story_data()
-    story_categories = story_data.get("story_categories", {})
-    print(f"Successfully loaded {len(story_categories)} story categories:")
-    for category_id in story_categories.keys():
-        print(f"  - {category_id}")
+def test_initialize_adventure_plans_ten_chapters() -> None:
+    state = ChapterManager.initialize_adventure_state(
+        10, "Astronomy", "clockwork_sky_city"
+    )
 
-    # Test initializing adventure state with a story category
-    if story_categories:
-        story_category = list(story_categories.keys())[0]
-        print(
-            f"\nTesting adventure state initialization with category: {story_category}"
+    assert state.metadata["story_category"] == "clockwork_sky_city"
+    plan = state.planned_chapter_types
+    assert len(plan) == state.story_length == 10
+    assert plan[-1] == ChapterType.CONCLUSION
+    assert plan.count(ChapterType.LESSON) == 3
+    assert plan.count(ChapterType.REFLECT) == 1
+    assert ChapterManager.check_chapter_sequence(plan)
+
+
+def test_initialize_adventure_rejects_missing_topic() -> None:
+    with pytest.raises(ValueError, match="Need at least 3 questions, but only have 0"):
+        ChapterManager.initialize_adventure_state(
+            10, "Nonexistent topic", "clockwork_sky_city"
         )
-        try:
-            # Initialize with 10 chapters and a dummy lesson topic
-            state = ChapterManager.initialize_adventure_state(
-                10, "math", story_category
-            )
-            print(f"Adventure state initialized successfully!")
-            print(f"Story length: {state.story_length}")
-            print(f"Chapter types: {[ct.value for ct in state.planned_chapter_types]}")
-            print(f"Selected theme: {state.selected_theme}")
-            print(
-                f"Selected setting: {state.selected_narrative_elements.get('settings', 'None')}"
-            )
-        except Exception as e:
-            print(f"Error initializing adventure state: {str(e)}")
-
-
-if __name__ == "__main__":
-    test_chapter_manager()
