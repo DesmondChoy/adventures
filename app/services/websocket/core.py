@@ -39,27 +39,14 @@ async def process_choice(
     if not state:
         return None, None, False, False
 
-    logger.debug(f"Raw choice_data: {choice_data}")
     if isinstance(choice_data, dict):
         chosen_path = (
             choice_data.get("id")
             or choice_data.get("chosen_path")
             or choice_data.get("choice", "")
         )
-        choice_text = choice_data.get("text") or choice_data.get("choice_text", "")
-        if "state" in choice_data:
-            logger.debug("Choice data contains state")
-            logger.debug(
-                f"State chapters: {len(choice_data['state'].get('chapters', []))}"
-            )
-            if choice_data["state"].get("chapters"):
-                last_chapter = choice_data["state"]["chapters"][-1]
-                logger.debug(f"Last chapter type: {last_chapter.get('chapter_type')}")
-                logger.debug(f"Last chapter has choices: {'choices' in last_chapter}")
     else:
-        chosen_path = str(choice_data)
-        choice_text = "Unknown choice"
-        logger.debug("Choice data is not a dictionary")
+        chosen_path = choice_data
 
     if chosen_path == "reveal_summary":
         return await handle_reveal_summary(
@@ -67,15 +54,22 @@ async def process_choice(
         )
 
     if chosen_path != "start":
+        if not isinstance(choice_data, dict):
+            return None, None, False, False
+        # Simulations omit the number. An explicit null or boolean is invalid.
+        chapter_number = choice_data.get("chapter_number")
+        if "chapter_number" in choice_data and type(chapter_number) is not int:
+            return None, None, False, False
         return await process_non_start_choice(
             chosen_path,
-            choice_text,
+            choice_data.get("text") or choice_data.get("choice_text", ""),
             state,
             state_manager,
             story_category,
             lesson_topic,
             websocket,
             connection_data,
+            chapter_number=chapter_number,
         )
 
     return await process_start_choice(

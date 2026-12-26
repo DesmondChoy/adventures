@@ -984,8 +984,27 @@ async def process_non_start_choice(
     lesson_topic: str,
     websocket: WebSocket,
     connection_data: Optional[Dict[str, Any]] = None,
+    *,
+    chapter_number: int | None = None,
 ) -> Tuple[Optional[ChapterContent], Optional[dict], bool, bool]:
     """Process a non-start choice from the user."""
+    if not state.chapters:
+        return None, None, False, False
+
+    previous_chapter = state.chapters[-1]
+    # Lesson IDs such as "correct" recur. Check both fields against the
+    # offered options before grading, recording telemetry or generating prose.
+    if (
+        previous_chapter.response is not None
+        or (chapter_number is not None and chapter_number != previous_chapter.chapter_number)
+        or not any(
+            choice.next_chapter == chosen_path and choice.text == choice_text
+            for choice in previous_chapter.chapter_content.choices
+        )
+    ):
+        logger.info("Ignoring a stale or invalid chapter choice")
+        return None, None, False, False
+
     logger.info(f"[ADVENTURE FLOW] Processing non-start choice: {chosen_path}")
     logger.info(f"[ADVENTURE FLOW] Current state chapters: {len(state.chapters)}")
     logger.info(f"[ADVENTURE FLOW] Current storytelling phase: {state.current_storytelling_phase}")
@@ -1009,7 +1028,6 @@ async def process_non_start_choice(
     is_final_chapter = current_chapter_number >= state.story_length
     logger.info(f"[ADVENTURE FLOW] Is final chapter (#{current_chapter_number} >= {state.story_length}): {is_final_chapter}")
 
-    previous_chapter = state.chapters[-1]
     logger.debug("\n=== DEBUG: Previous Chapter Info ===")
     logger.debug(f"Previous chapter number: {previous_chapter.chapter_number}")
     logger.debug(f"Previous chapter type: {previous_chapter.chapter_type}")

@@ -1480,6 +1480,7 @@ export async function displayChoices(choices) {
 
             // If connection is not open, attempt to reconnect before proceeding
             if (storyWebSocket?.readyState !== WebSocket.OPEN) {
+                const chapterAtClick = getDisplayedChapterNumber();
                 showLoader();
                 showError('Reconnecting...');
 
@@ -1511,7 +1512,11 @@ export async function displayChoices(choices) {
                         showError('Connection lost. Please refresh the page.');
                         return;
                     }
-                    // Connection restored, continue with choice
+                    // Reconnecting can replace the buttons or advance the chapter
+                    // while its new choices are still waiting for an image.
+                    if (!button.isConnected || getDisplayedChapterNumber() !== chapterAtClick) {
+                        return;
+                    }
                 } catch (err) {
                     hideLoader();
                     showError('Connection lost. Please refresh the page.');
