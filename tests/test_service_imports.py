@@ -57,3 +57,16 @@ import tests.simulations.generate_chapter_summaries
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_memory_lane_server_import_waits_for_local_overrides() -> None:
+    """The preview must disable dotenv before anything imports the app."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, tests.memory_lane.server\nassert 'app' not in sys.modules",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )

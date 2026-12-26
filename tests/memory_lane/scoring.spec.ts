@@ -78,3 +78,49 @@ for (const { correct, percentage, answers } of cases) {
     }
   });
 }
+
+test('an unfinished checkpoint prompts the player to finish', async ({ page }) => {
+  const checkpoint = await page.request.post('/fixtures');
+  await expect(checkpoint).toBeOK();
+  const { id } = await checkpoint.json();
+  await page.route(url => url.hostname !== '127.0.0.1', route => route.abort());
+  await page.addInitScript(() => localStorage.setItem('summary_access_token', 'test-token'));
+  await page.goto(`/adventure/summary?state_id=${id}`);
+  await expect(page.getByText(/Please finish all chapters/)).toBeVisible();
+  await expect(page.locator('.educational-card, .chapter-card')).toHaveCount(0);
+});
+
+for (const scenario of ['missing explanation', 'no answers']) {
+  test(`Memory Lane displays recorded results with ${scenario}`, async ({ page }) => {
+    const noAnswers = scenario === 'no answers';
+    const imported = await page.request.post('/adventure/api/store-adventure-state', {
+      headers: { Authorization: 'Bearer test-token' },
+      data: {
+        ...saved,
+        lesson_questions: noAnswers ? [] : [
+          { ...saved.lesson_questions[0], explanation: null },
+          ...saved.lesson_questions.slice(1),
+        ],
+        chapters: saved.chapters.map(chapter => noAnswers && chapter.chapter_type === 'lesson'
+          ? { ...chapter, response: null } : chapter),
+      },
+    });
+    await expect(imported).toBeOK();
+    const { state_id } = await imported.json();
+    await page.route(url => url.hostname !== '127.0.0.1', route => route.abort());
+    await page.addInitScript(() => localStorage.setItem('summary_access_token', 'test-token'));
+    await page.goto(`/adventure/summary?state_id=${state_id}`);
+    await expect(page.locator('.chapter-card')).toHaveCount(10);
+    await expect(page.locator('.glass-card').filter({ hasText: 'Questions Answered' }).locator('p'))
+      .toHaveText(['Questions Answered', noAnswers ? '0' : '3']);
+    await expect(page.locator('.educational-card')).toHaveCount(noAnswers ? 0 : 3);
+    await expect(page.locator('.educational-card.correct')).toHaveCount(noAnswers ? 0 : 2);
+    if (!noAnswers) {
+      const first = page.locator('.educational-card').first();
+      await expect(first).toContainText('Your answer: The Sun');
+      await first.getByRole('button', { name: 'Show explanation' }).click();
+      await expect(first.getByText(saved.lesson_questions[0].explanation)).toBeVisible();
+    }
+    await expect(page.locator('body')).not.toContainText(/NaN|Infinity|No answer recorded/);
+  });
+}

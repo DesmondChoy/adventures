@@ -48,6 +48,9 @@ class SQLiteAdventureStorage:
         explicit_is_complete: bool | None = None,
         new_adventure_id: str | None = None,
     ) -> str:
+        # Memory Lane installs local dotenv overrides before the first app import.
+        from app.services.state_storage_service import has_final_chapter, stored_snapshot
+
         record_id = adventure_id or new_adventure_id or str(uuid4())
         metadata = state_data.get("metadata") or {}
         story_category = metadata.get("story_category")
@@ -57,13 +60,10 @@ class SQLiteAdventureStorage:
         is_complete = (
             bool(explicit_is_complete)
             if explicit_is_complete is not None
-            else any(
-                isinstance(ch, dict) and ch.get("chapter_type") == "summary"
-                for ch in chapters
-            )
+            else has_final_chapter(chapters)
         )
         now = datetime.now(timezone.utc).isoformat()
-        serialized = json.dumps(state_data)
+        serialized = json.dumps(stored_snapshot(state_data, is_complete))
         user_id_str = str(user_id) if user_id is not None else None
 
         existing = self._conn.execute(

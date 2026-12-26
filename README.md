@@ -223,13 +223,23 @@ npx playwright install chromium
 - `npm run test:memory-lane` checks **0/3 (0%), 1/3 (33%), 2/3 (67%) and
   3/3 (100%)** in Chromium. Each test checks the score at the ending, clicks
   the button, verifies the saved completion and summary API response, expands
-  all ten recaps and checks the grading of every answer. CI runs these tests
-  on pull requests.
+  all ten recaps and checks the grading of every answer. Three more cases
+  cover an unfinished save, a missing explanation and a completed adventure
+  with no answers. CI runs these tests on pull requests.
 
 Run one command at a time. Each starts the app on `127.0.0.1:8179` with a
 temporary SQLite database. The browser uses the app's WebSocket and summary
 page. The local server simulates sign-in and telemetry, supplies a fixed
 Chapter 10 recap and uses a local illustration. No model calls are needed.
+
+Memory Lane counts each recorded lesson answer once. If a saved review is
+incomplete, it can recover answers and explanations from the corresponding
+lesson chapters. Unanswered prompts earn no grade. With no recorded answers,
+the page shows zero questions answered and keeps the chapter recaps.
+
+When a direct Gemini summary request fails, the chapter manager retries by
+streaming. If generation fails, an excerpt can fill a missing recap. A fallback
+preserves any title or recap already saved for that chapter.
 
 ### Simulations and summary tooling
 
@@ -278,12 +288,18 @@ and stylesheet references. Use `--skip-install` if dependencies are installed.
 | `GET /api/user/current-adventure` | Returns the current authenticated user's incomplete adventure, if any. |
 | `GET /api/adventure/active_by_client_uuid/{client_uuid}` | Looks up an active guest-linked adventure for the authenticated user. |
 | `POST /api/adventure/{adventure_id}/abandon` | Abandons an incomplete adventure owned by the authenticated user. |
-| `GET /adventure/api/adventure-summary?state_id=<uuid>` | Returns summary data for a completed adventure. |
-| `POST /adventure/api/store-adventure-state` | Imports a finished adventure for an authenticated user. Omit `adventure_id`. An existing owned ID returns HTTP 409. An import without a final conclusion or summary returns HTTP 422. |
+| `GET /adventure/api/adventure-summary?state_id=<uuid>` | Returns summary data for a completed adventure. Unfinished or abandoned adventures return HTTP 400. |
+| `POST /adventure/api/store-adventure-state` | Imports a finished adventure for an authenticated user. Omit `adventure_id`. An existing owned ID returns HTTP 409. The last story chapter must be a conclusion, optionally followed by a summary. Other endings return HTTP 422. |
 | `GET /adventure/api/get-adventure-state/{state_id}` | Fetches a stored adventure state by ID. |
 
 Both active adventure lookups return `story_category_id` for comparison
 and WebSocket connections, and `story_category` for display.
+
+The summary API checks the stored completion flag and the original ending
+before reconstructing chapters. Abandonment and expiry also set the completion
+flag. To distinguish those cases at Chapter 10, the server marks the checkpoint
+with `state_data.summary_pending` until the final save. Older records that end
+at the conclusion and lack this marker still use the saved completion flag.
 
 ### Feedback APIs
 

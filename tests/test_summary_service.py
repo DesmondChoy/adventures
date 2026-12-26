@@ -156,7 +156,7 @@ async def test_get_adventure_state_raises_when_missing(
         await summary_service.get_adventure_state_from_id("missing-state")
 
 
-def test_ensure_conclusion_marks_highest_numbered_chapter(
+async def test_formatter_rejects_an_unfinished_story_without_rewriting_it(
     summary_service: SummaryService,
 ) -> None:
     state = AdventureState(
@@ -165,9 +165,9 @@ def test_ensure_conclusion_marks_highest_numbered_chapter(
         chapters=[_chapter(1, ChapterType.STORY), _chapter(2, ChapterType.STORY)],
     )
 
-    result = summary_service.ensure_conclusion_chapter(state)
-
-    assert result.chapters[-1].chapter_type == ChapterType.CONCLUSION
+    with pytest.raises(SummaryGenerationError):
+        await summary_service.format_adventure_summary_data(state)
+    assert state.chapters[-1].chapter_type == ChapterType.STORY
 
 
 @pytest.mark.asyncio

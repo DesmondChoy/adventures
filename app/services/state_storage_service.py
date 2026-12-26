@@ -10,15 +10,30 @@ logger = logging.getLogger("story_app")
 
 
 def has_final_chapter(chapters: object) -> bool:
-    """Use the same completion rule for imports and stored records."""
+    """A saved ending is a conclusion, optionally followed by its summary."""
     if not isinstance(chapters, list) or not chapters:
         return False
-    if not isinstance(chapters[-1], dict):
-        return False
-    chapter_type = chapters[-1].get("chapter_type")
-    return isinstance(chapter_type, str) and chapter_type.lower() in (
-        "conclusion", "summary"
-    )
+
+    def chapter_type(chapter: object) -> str:
+        value = chapter.get("chapter_type") if isinstance(chapter, dict) else None
+        return value.lower() if isinstance(value, str) else ""
+
+    if chapter_type(chapters[-1]) == "summary":
+        return len(chapters) >= 2 and chapter_type(chapters[-2]) == "conclusion"
+    return chapter_type(chapters[-1]) == "conclusion"
+
+
+def stored_snapshot(state_data: dict, is_complete: bool) -> dict:
+    """Distinguish a checkpoint waiting for reveal from a completed import.
+
+    Abandonment and expiry flip the row's is_complete flag without rewriting
+    state_data. The checkpoint marker belongs only to this stored snapshot.
+    """
+    if not is_complete and has_final_chapter(state_data.get("chapters")):
+        return {**state_data, "summary_pending": True}
+    if "summary_pending" in state_data:
+        return {key: value for key, value in state_data.items() if key != "summary_pending"}
+    return state_data
 
 
 class StateStorageService:
@@ -185,6 +200,8 @@ class StateStorageService:
             else:
                 is_complete = has_final_chapter(chapters)
 
+            state_data = stored_snapshot(state_data, is_complete)
+
             # Prepare the record for insertion/update
             record = {
                 "user_id": user_id_for_db,  # Use stringified user_id
@@ -338,13 +355,12 @@ class StateStorageService:
             adventure_id: Adventure UUID.
 
         Returns:
-            Optional[Dict[str, Any]]: Record containing id, user_id, client_uuid,
-            and state_data if found.
+            Optional[Dict[str, Any]]: Record with ownership, completion status and state data if found.
         """
         try:
             response = (
                 self.supabase.table("adventures")
-                .select("id, user_id, client_uuid, state_data")
+                .select("id, user_id, client_uuid, is_complete, state_data")
                 .eq("id", adventure_id)
                 .maybe_single()
                 .execute()

@@ -167,3 +167,68 @@ async def test_projected_creation_retry_keeps_one_preallocated_id():
     assert writes[0] == writes[1]
     assert result == writes[0]["id"]
     assert notifications == []
+
+
+async def test_adventure_record_includes_completion_for_summary_display():
+    def handle(request):
+        fields = request.url.params["select"].split(",")
+        return httpx.Response(
+            200, json=[{field: field == "is_complete" for field in fields}]
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        record = await storage_for(client).get_adventure_record(ADVENTURE_ID)
+    assert record["is_complete"] is True
+
+
+async def test_abandon_at_conclusion_does_not_unlock_memory_lane(monkeypatch):
+    """The same completed flag is set on abandon and on a successful final save."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.auth.dependencies import get_current_user_id_optional
+    from app.services.summary import service
+
+    row = {"id": ADVENTURE_ID, "user_id": str(USER_ID)}
+
+    def handle(request):
+        if request.method == "PATCH":
+            row.update(json.loads(request.content))
+            return httpx.Response(200, json=[{"id": ADVENTURE_ID}])
+        return httpx.Response(200, json=[row])
+
+    telemetry = MagicMock()
+    telemetry.get_adventure_total_duration = AsyncMock(return_value="8 mins")
+    monkeypatch.setattr(summary_router, "get_telemetry_service", lambda: telemetry)
+    monkeypatch.setattr(service, "get_telemetry_service", lambda: telemetry)
+    state = {
+        "chapters": [
+            {"chapter_number": 1, "chapter_type": "conclusion", "content": "End"}
+        ],
+        "story_length": 1,
+    }
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http_client:
+        storage = storage_for(http_client)
+        await storage.store_state(
+            state,
+            adventure_id=ADVENTURE_ID,
+            user_id=USER_ID,
+            explicit_is_complete=False,
+        )
+        assert await storage.abandon_adventure(ADVENTURE_ID, USER_ID)
+        assert row["is_complete"] is True
+        app = FastAPI()
+        app.include_router(summary_router.router, prefix="/adventure")
+        app.dependency_overrides[get_current_user_id_optional] = lambda: USER_ID
+        app.dependency_overrides[summary_router.get_summary_service] = lambda: (
+            SummaryService(storage)
+        )
+        with TestClient(app) as client:
+            url = f"/adventure/api/adventure-summary?state_id={ADVENTURE_ID}"
+            assert client.get(url).status_code == 400
+            await storage.store_state(
+                state,
+                adventure_id=ADVENTURE_ID,
+                user_id=USER_ID,
+                explicit_is_complete=True,
+            )
+            assert client.get(url).status_code == 200

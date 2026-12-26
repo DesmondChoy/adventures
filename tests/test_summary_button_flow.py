@@ -15,11 +15,15 @@ async def test_generated_state_reconstructs_and_formats_for_memory_lane() -> Non
     assert state is not None
 
     service = SummaryService(MagicMock(spec=StateStorageService))
-    state = service.ensure_conclusion_chapter(state)
     summary = await service.format_adventure_summary_data(state)
 
     assert len(summary["chapter_summaries"]) == state.story_length
     assert summary["chapter_summaries"][-1]["chapter_type"] == "conclusion"
-    assert summary["educational_questions"]
+    assert summary["educational_questions"] == []
+    assert (
+        summary["statistics"]["questions_answered"]
+        == summary["statistics"]["correct_answers"]
+        == 0
+    )
     assert summary["statistics"]["chapters_completed"] == state.story_length
     assert state.chapters[-1].chapter_type == ChapterType.CONCLUSION

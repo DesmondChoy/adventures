@@ -11,6 +11,7 @@ from app.auth.dependencies import get_current_user_id, get_current_user_id_optio
 from app.data.lesson_corrections import correct_saved_helium_lesson
 from app.services.state_storage_service import StateStorageService, has_final_chapter
 from app.services.summary import StateNotFoundError, SummaryError, SummaryService
+from app.services.summary.exceptions import IncompleteAdventureError
 from app.services.telemetry_service import TelemetryService
 from app.utils.case_conversion import snake_to_camel_dict
 
@@ -46,7 +47,7 @@ async def validate_user_adventure_access(
 ) -> dict:
     """
     Validate that the user has access to the adventure.
-    Returns the state_data if access is allowed, raises HTTPException otherwise.
+    Returns the authorized record if access is allowed, raises HTTPException otherwise.
     """
     adventure_record = await summary_service.state_storage_service.get_adventure_record(
         state_id
@@ -64,7 +65,7 @@ async def validate_user_adventure_access(
     # If adventure has no user_id (guest adventure), allow access
     if adventure_user_id_str is None:
         logger.info(f"Allowing access to guest adventure {state_id}")
-        return state_data
+        return adventure_record
 
     # If user is not authenticated, deny access to user adventures
     if not user_id:
@@ -81,7 +82,7 @@ async def validate_user_adventure_access(
         raise HTTPException(status_code=403, detail="Access denied: not your adventure")
 
     logger.info(f"User {user_id} granted access to their adventure {state_id}")
-    return state_data
+    return adventure_record
 
 
 # Create router
@@ -123,8 +124,7 @@ async def get_adventure_summary(
     """API endpoint to get the adventure summary data.
 
     Args:
-        state_id: Optional ID of the stored state to use for generating the summary.
-               If not provided, uses the current adventure state.
+        state_id: ID of the completed adventure. Missing IDs return HTTP 400.
         user_id: Optional authenticated user ID for security validation.
         summary_service: Injected SummaryService
     """
@@ -149,17 +149,14 @@ async def get_adventure_summary(
 
     try:
         # SECURITY: Validate user access to this adventure before proceeding
-        state_data = await validate_user_adventure_access(
+        record = await validate_user_adventure_access(
             state_id, user_id, summary_service
         )
 
-        # Get adventure state from storage or active state
-        logger.info(f"Getting adventure state from ID: {state_id}")
-        adventure_state = await summary_service.get_adventure_state_from_id(state_id)
-
-        # Ensure the last chapter is properly identified as a CONCLUSION chapter
-        logger.info("Ensuring CONCLUSION chapter is properly identified")
-        adventure_state = summary_service.ensure_conclusion_chapter(adventure_state)
+        adventure_state = await summary_service.reconstruct_summary_state(record)
+        summary_data = await summary_service.format_adventure_summary_data(
+            adventure_state, state_id
+        )
 
         # Log summary_viewed event with deduplication
         if adventure_state:
@@ -210,10 +207,6 @@ async def get_adventure_summary(
             except Exception as tel_e:
                 logger.error(f"Error logging 'summary_viewed' event: {tel_e}")
 
-        # Format the adventure state data for the React summary component
-        logger.info("Formatting adventure summary data")
-        summary_data = await summary_service.format_adventure_summary_data(adventure_state, state_id)
-
         # Convert all keys from snake_case to camelCase at the API boundary
         camel_case_data = snake_to_camel_dict(summary_data)
 
@@ -222,6 +215,8 @@ async def get_adventure_summary(
     except HTTPException:
         # Re-raise HTTP exceptions (from validation)
         raise
+    except IncompleteAdventureError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except StateNotFoundError as e:
         logger.warning(f"State not found: {str(e)}")
         raise HTTPException(status_code=404, detail=str(e))
@@ -254,7 +249,7 @@ async def store_adventure_state(
         if not has_final_chapter(state_data.get("chapters")):
             raise HTTPException(
                 status_code=422,
-                detail="Imports must end with a conclusion or summary chapter.",
+                detail="Imports must end with a conclusion, optionally followed by a summary.",
             )
         state_id = await summary_service.store_adventure_state(state_data, user_id=user_id)
         return {"state_id": state_id}
@@ -277,12 +272,12 @@ async def get_adventure_state(
     """Retrieve adventure state by ID with user ownership validation."""
     try:
         # SECURITY: Validate user access to this adventure before proceeding
-        state_data = await validate_user_adventure_access(
+        record = await validate_user_adventure_access(
             state_id, user_id, summary_service
         )
 
         logger.info(f"User {user_id} successfully retrieved adventure state {state_id}")
-        return correct_saved_helium_lesson(state_data)
+        return correct_saved_helium_lesson(record["state_data"])
     except HTTPException:
         # Re-raise HTTP exceptions (from validation)
         raise

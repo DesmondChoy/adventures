@@ -3,18 +3,25 @@ Main service class for managing adventure summaries.
 """
 
 import logging
-from typing import Dict, Any, Optional, List
+from typing import Any
 from uuid import UUID
 
-from app.models.story import AdventureState, ChapterType
-from app.services.state_storage_service import StateStorageService
+from pydantic import ValidationError
+
+from app.models.story import AdventureState, ChapterType, LessonResponse
 from app.services.adventure_state_manager import AdventureStateManager
-from app.services.telemetry_service import get_telemetry_service
-from app.services.summary.exceptions import StateNotFoundError, SummaryGenerationError
-from app.services.summary.dto import AdventureSummaryDTO
+from app.services.state_storage_service import StateStorageService, has_final_chapter
 from app.services.summary.chapter_processor import ChapterProcessor
+from app.services.summary.dto import AdventureSummaryDTO
+from app.services.summary.exceptions import (
+    IncompleteAdventureError,
+    StateNotFoundError,
+    SummaryGenerationError,
+)
+from app.services.summary.helpers import ChapterTypeHelper
 from app.services.summary.question_processor import QuestionProcessor
 from app.services.summary.stats_processor import StatsProcessor
+from app.services.telemetry_service import get_telemetry_service
 
 logger = logging.getLogger("summary_service")
 
@@ -29,145 +36,128 @@ class SummaryService:
             state_storage_service: Service for storing and retrieving state
         """
         self.state_storage_service = state_storage_service
-        self.chapter_processor = ChapterProcessor()
-        self.question_processor = QuestionProcessor()
-        self.stats_processor = StatsProcessor()
 
-    async def get_adventure_state_from_id(
-        self, state_id: Optional[str] = None
-    ) -> AdventureState:
-        """Retrieves and reconstructs AdventureState from storage or active state.
+    async def get_adventure_state_from_id(self, state_id: str) -> AdventureState:
+        record = await self.state_storage_service.get_adventure_record(state_id)
+        if not record:
+            raise StateNotFoundError("Adventure not found")
+        return await self.reconstruct_summary_state(record)
 
-        Args:
-            state_id: Optional ID of the stored state
-
-        Returns:
-            Reconstructed AdventureState object
-
-        Raises:
-            StateNotFoundError: If state cannot be found or reconstructed
-        """
-        # Create the adventure state manager
-        state_manager = AdventureStateManager()
-
-        # First try to get state from the state manager (active state)
-        state = state_manager.get_current_state()
-
-        # If no active state and state_id is provided, try to get from storage
-        if not state and state_id:
-            logger.info(f"No active state, trying to get stored state: {state_id}")
-
-            # Get the stored state from the storage service
-            stored_state = await self.state_storage_service.get_state(state_id)
-
-            if not stored_state:
-                logger.warning(f"No stored state found with ID: {state_id}")
-                raise StateNotFoundError(
-                    "No adventure state found. Please complete an adventure to view the summary."
-                )
-
-            try:
-                logger.info(f"Retrieved state with ID: {state_id}")
-
-                # Use the method to reconstruct state from stored data
-                state = await state_manager.reconstruct_state_from_storage(stored_state)
-
-                if not state:
-                    logger.error("State reconstruction failed")
-                    raise StateNotFoundError("Failed to reconstruct adventure state")
-
-                logger.info(f"Successfully reconstructed state with ID: {state_id}")
-            except Exception as e:
-                logger.error(f"Error reconstructing state: {str(e)}")
-                raise StateNotFoundError(f"Error reconstructing state: {str(e)}")
-
-        # If we still don't have a state, return 404
-        if not state:
-            logger.warning("No active adventure state found")
-            raise StateNotFoundError(
-                "No adventure state found. Please complete an adventure to view the summary."
+    @staticmethod
+    async def reconstruct_summary_state(record: dict) -> AdventureState:
+        """Validate the original ending before resume logic can repair chapter types."""
+        data = record.get("state_data")
+        if not isinstance(data, dict):
+            raise SummaryGenerationError("Invalid adventure state data")
+        if (
+            record.get("is_complete") is not True
+            or data.get("summary_pending")
+            or not has_final_chapter(data.get("chapters"))
+        ):
+            raise IncompleteAdventureError(
+                "Finish the adventure before viewing its summary."
             )
 
+        # Tolerate damage to optional review data without changing the saved state
+        # or relaxing validation of a live adventure.
+        data = dict(data)
+        rows = data.get("lesson_questions")
+        data["lesson_questions"] = (
+            [row for row in rows if isinstance(row, dict)]
+            if isinstance(rows, list)
+            else []
+        )
+        for key in ("chapter_summaries", "summary_chapter_titles"):
+            values = data.get(key)
+            # The index identifies the chapter. Keep gaps in place.
+            data[key] = (
+                [value if isinstance(value, str) else "" for value in values]
+                if isinstance(values, list)
+                else []
+            )
+        metadata = data.get("metadata")
+        data["metadata"] = dict(metadata) if isinstance(metadata, dict) else {}
+        # Simulation exports use a top-level field that AdventureState does not store.
+        if isinstance(data.get("simulation_metadata"), dict):
+            data["metadata"]["simulation_metadata"] = data["simulation_metadata"]
+
+        chapters = []
+        for original in data["chapters"]:
+            if not isinstance(original, dict):
+                raise SummaryGenerationError("Invalid chapter data")
+            chapter = original.copy()
+            if ChapterTypeHelper.is_lesson_chapter(chapter.get("chapter_type")):
+                if not isinstance(chapter.get("question"), dict):
+                    chapter["question"] = None
+                response = chapter.get("response")
+                if isinstance(response, dict) and not response.get("question"):
+                    # Some older saves keep the question only on the chapter.
+                    response = {**response, "question": chapter["question"]}
+                if response is not None:
+                    try:
+                        chapter["response"] = LessonResponse.model_validate(
+                            response, strict=True
+                        ).model_dump()
+                    except ValidationError:
+                        chapter["response"] = None
+            chapters.append(chapter)
+        data["chapters"] = chapters
+        if not data.get("planned_chapter_types"):
+            data["planned_chapter_types"] = [
+                ch.get("chapter_type", "story") for ch in chapters
+            ]
+
+        state = await AdventureStateManager().reconstruct_state_from_storage(data)
+        if state is None:
+            raise SummaryGenerationError("Could not reconstruct the saved adventure.")
         return state
 
-    def ensure_conclusion_chapter(self, state: AdventureState) -> AdventureState:
-        """Ensures the last chapter is properly identified as a CONCLUSION chapter."""
-        return self.chapter_processor.ensure_conclusion_chapter(state)
-
-    async def format_adventure_summary_data(self, state: AdventureState, adventure_id: Optional[str] = None) -> Dict[str, Any]:
-        """Transform AdventureState into formatted summary data.
-
-        Args:
-            state: The adventure state to process
-
-        Returns:
-            Formatted data for the summary view
-        """
+    @staticmethod
+    async def format_adventure_summary_data(
+        state: AdventureState, adventure_id: str | None = None
+    ) -> dict[str, Any]:
+        """Format recorded answers and recaps for the summary application."""
         try:
-            # Log detailed state information for debugging
-            logger.info("\n=== Building Adventure Summary Data ===")
-            logger.info(f"Total chapters: {len(state.chapters)}")
-            logger.info(f"Story length: {state.story_length}")
+            recaps = ChapterProcessor.extract_chapter_summaries(state)
+            if not recaps or recaps[-1]["chapter_type"] != ChapterType.CONCLUSION:
+                raise SummaryGenerationError("Missing final conclusion")
 
-            # Extract data with fallbacks for missing elements
-            chapter_summaries = self.chapter_processor.extract_chapter_summaries(state)
-            logger.info(f"Extracted {len(chapter_summaries)} chapter summaries")
-
-            educational_questions = (
-                self.question_processor.extract_educational_questions(state)
-            )
-            logger.info(f"Extracted {len(educational_questions)} educational questions")
-
-            # Calculate actual time spent if adventure_id is available
+            # The React cards always render a learner answer and a grade. Prompts
+            # without a recorded response belong outside that review.
+            questions = [
+                q
+                for q in QuestionProcessor.extract_educational_questions(state)
+                if "user_answer" in q
+            ]
             time_spent = "-- mins"
             if adventure_id:
                 try:
-                    from uuid import UUID
-                    time_spent = await get_telemetry_service().get_adventure_total_duration(UUID(adventure_id))
-                except Exception as e:
-                    logger.warning(f"Failed to get actual duration, using fallback: {e}")
-            
-            statistics = self.stats_processor.calculate_adventure_statistics(
-                state, educational_questions, time_spent=time_spent
-            )
-            logger.info(f"Calculated statistics: {statistics}")
-
-            # Create the DTO
-            summary_dto = AdventureSummaryDTO(
-                chapter_summaries=chapter_summaries,
-                educational_questions=educational_questions,
-                statistics=statistics,
-            )
-
-            # Return the data in snake_case format
-            return summary_dto.to_dict()
-
-        except Exception as e:
-            logger.error(f"Error formatting summary data: {e}")
-            # Return minimal valid structure on error with snake_case keys
-            return {
-                "chapter_summaries": [],
-                "educational_questions": [
-                    {
-                        "question": "What did you think of your adventure?",
-                        "user_answer": "It was great!",
-                        "is_correct": True,
-                        "explanation": "We're glad you enjoyed it.",
-                    }
-                ],
-                "statistics": {
-                    "chapters_completed": len([c for c in state.chapters if c.chapter_type != ChapterType.SUMMARY]) if state else 0,
-                    "questions_answered": 1,
-                    "time_spent": time_spent if 'time_spent' in locals() else "-- mins",
-                    "correct_answers": 1,
-                },
-            }
+                    time_spent = (
+                        await get_telemetry_service().get_adventure_total_duration(
+                            UUID(adventure_id)
+                        )
+                    )
+                except Exception as error:  # noqa: BLE001 - telemetry failures must not hide recaps
+                    logger.warning("Could not load adventure duration: %s", error)
+            return AdventureSummaryDTO(
+                chapter_summaries=recaps,
+                educational_questions=questions,
+                statistics=StatsProcessor.calculate_adventure_statistics(
+                    state, questions, time_spent
+                ),
+            ).to_dict()
+        except SummaryGenerationError:
+            raise
+        except Exception as error:
+            raise SummaryGenerationError(
+                "Could not format the saved adventure."
+            ) from error
 
     async def store_adventure_state(
         self,
-        state_data: Dict[str, Any],
-        adventure_id: Optional[str] = None,
-        user_id: Optional[UUID] = None,
+        state_data: dict[str, Any],
+        adventure_id: str | None = None,
+        user_id: UUID | None = None,
     ) -> str:
         """Store adventure state with enhanced processing.
 
@@ -182,38 +172,13 @@ class SummaryService:
             SummaryGenerationError: If there was an error processing or storing the state
         """
         try:
-            # Log critical fields to help with debugging
-            logger.info("Storing adventure state with the following fields:")
-            logger.info(f"Chapters count: {len(state_data.get('chapters', []))}")
-            logger.info(
-                f"Chapter summaries count: {len(state_data.get('chapter_summaries', []))}"
-            )
-            logger.info(
-                f"Summary chapter titles count: {len(state_data.get('summary_chapter_titles', []))}"
-            )
-            logger.info(
-                f"Lesson questions count: {len(state_data.get('lesson_questions', []))}"
-            )
-
-            # Ensure chapter_summaries exists
-            if not state_data.get("chapter_summaries"):
-                state_data["chapter_summaries"] = []
-                logger.info("Created empty chapter_summaries array")
-
-            # Ensure summary_chapter_titles exists
-            if not state_data.get("summary_chapter_titles"):
-                state_data["summary_chapter_titles"] = []
-                logger.info("Created empty summary_chapter_titles array")
-
-            # REMOVED: process_stored_chapter_summaries function call
-            # This function was causing state corruption during summary display
-            # by modifying and saving state during what should be read-only operations
-            logger.info("Skipping summary generation during storage - summaries should already exist from adventure flow")
-
-            # REMOVED: process_stored_lesson_questions during storage
-            # Like chapter summaries, lesson questions should already exist from adventure flow
-            # This ensures summary display remains read-only
-            logger.info("Skipping lesson question processing during storage - questions should already exist from adventure flow")
+            for key in (
+                "chapter_summaries",
+                "summary_chapter_titles",
+                "lesson_questions",
+            ):
+                if state_data.get(key) is None:
+                    state_data[key] = []
 
             if user_id:
                 metadata = state_data.get("metadata")
@@ -233,6 +198,7 @@ class SummaryService:
                     f"Successfully stored new enhanced state with ID: {state_id}"
                 )
             return state_id
-        except Exception as e:
-            logger.error(f"Error storing adventure state: {str(e)}")
-            raise SummaryGenerationError(f"Error storing adventure state: {str(e)}")
+        except Exception as error:
+            raise SummaryGenerationError(
+                f"Error storing adventure state: {error}"
+            ) from error
