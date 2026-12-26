@@ -249,8 +249,13 @@ async def ensure_all_summaries_exist(state: AdventureState) -> None:
                 while len(state.summary_chapter_titles) <= chapter_index:
                     state.summary_chapter_titles.append("")
 
-                state.chapter_summaries[chapter_index] = summary_result["summary"]
-                if "title" in summary_result:
+                # A background task may have finished while the provider ran.
+                if not state.chapter_summaries[chapter_index]:
+                    state.chapter_summaries[chapter_index] = summary_result["summary"]
+                if (
+                    "title" in summary_result
+                    and not state.summary_chapter_titles[chapter_index]
+                ):
                     state.summary_chapter_titles[chapter_index] = summary_result["title"]
 
             logger.info(f"Generated on-demand summary for chapter {chapter.chapter_number}")

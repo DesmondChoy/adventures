@@ -1,8 +1,7 @@
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, TypedDict
 import random
 import logging
 import math
-import re
 import json
 from datetime import datetime
 from app.models.story import ChapterType, AdventureState, ChapterData, ChapterContent
@@ -16,6 +15,12 @@ from app.services.llm.prompt_templates import (
 )
 
 logger = logging.getLogger("story_app")
+
+
+class ChapterSummary(TypedDict):
+    title: str
+    summary: str
+    is_fallback: bool
 
 
 def load_story_data() -> Dict[str, Any]:
@@ -473,7 +478,7 @@ class ChapterManager:
 
         question_count = len(topic_questions)
         logger.info(
-            f"Counted available questions for topic",
+            "Counted available questions for topic",
             extra={
                 "lesson_topic": lesson_topic,
                 "difficulty": difficulty,
@@ -741,7 +746,7 @@ class ChapterManager:
         chosen_choice: str = None,
         choice_context: str = "",
         context: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, str]:
+    ) -> ChapterSummary:
         """Generate a concise summary of the chapter content.
 
         Args:
@@ -750,7 +755,7 @@ class ChapterManager:
             choice_context: Additional context about the choice (e.g., whether it was correct/incorrect)
 
         Returns:
-            A dictionary containing the title and summary of the chapter
+            The title and summary. Fallback results may only fill missing fields.
 
         Note:
             This method is called after each chapter is completed to generate summaries
@@ -823,70 +828,28 @@ class ChapterManager:
                     chunks.append(chunk)
                 raw_summary = "".join(chunks)
 
-            # logger.debug(f"Raw collected summary before strip: '{raw_summary}'")
-            # logger.debug(f"Raw collected summary length: {len(raw_summary)}")
-
-            # Strip whitespace
-            summary = raw_summary.strip()
-            # logger.debug(f"Stripped summary length: {len(summary)}")
-
-            # logger.info(f"Generated chapter summary: '{summary}'")
-
-            # Parse the response to extract title and summary
             title = ""
             summary_text = ""
-
-            # Split by section headers
-            sections = summary.split("# ")
-
-            # Extract title and summary
-            for section in sections:
+            for section in raw_summary.strip().split("# "):
                 if section.startswith("CHAPTER TITLE"):
-                    title = section.replace("CHAPTER TITLE", "").strip()
+                    title = section.removeprefix("CHAPTER TITLE").strip()
                 elif section.startswith("CHAPTER SUMMARY"):
-                    summary_text = section.replace("CHAPTER SUMMARY", "").strip()
+                    summary_text = section.removeprefix("CHAPTER SUMMARY").strip()
 
-            # If we couldn't extract a title, use a default
-            if not title:
-                title = f"Chapter Summary"
-                logger.warning("Could not extract title from response, using default")
-
-            # If we couldn't extract a summary, use the whole response
-            if not summary_text:
-                summary_text = summary
-                logger.warning(
-                    "Could not extract summary from response, using full response"
-                )
-
-            # Ensure the summary is not empty - use a more robust check
-            if (
-                not summary_text or len(summary_text) < 5
-            ):  # Consider very short summaries as empty too
-                logger.warning(
-                    f"Generated summary is empty or too short: '{summary_text}', using fallback"
-                )
-                # Use a simple fallback summary based on the first paragraph
-                paragraphs = [p for p in chapter_content.split("\n\n") if p.strip()]
-                if paragraphs:
-                    first_para = paragraphs[0]
-                    words = first_para.split()[:30]
-                    summary_text = " ".join(words) + "..."
-                    logger.debug(f"Using fallback summary: {summary_text}")
-                else:
-                    summary_text = "A scene from the story"
-                    logger.info("Using generic fallback summary")
-
-                # Also generate a default title if we're using a fallback summary
-                if title == "Chapter Summary":
-                    title = "Adventure Chapter"
-
-            return {"title": title, "summary": summary_text}
+            if len(summary_text) >= 5:
+                return {
+                    "title": title or "Chapter Summary",
+                    "summary": summary_text,
+                    "is_fallback": not title,
+                }
+            logger.warning("Missing or short chapter summary, using chapter excerpt")
         except Exception as e:
             logger.error(f"Error generating chapter summary: {str(e)}")
-            # Return a simplified summary based on the first paragraph
-            paragraphs = [p for p in chapter_content.split("\n\n") if p.strip()]
-            if paragraphs:
-                first_para = paragraphs[0]
-                words = first_para.split()[:30]
-                return {"title": "Adventure Chapter", "summary": " ".join(words) + "..."}
-            return {"title": "Adventure Chapter", "summary": "A scene from the story"}
+
+        words = chapter_content.strip().split("\n\n", 1)[0].split()
+        excerpt = " ".join(words[:30]) + ("..." if len(words) > 30 else "")
+        return {
+            "title": "Adventure Chapter",
+            "summary": excerpt or "Chapter summary not available",
+            "is_fallback": True,
+        }

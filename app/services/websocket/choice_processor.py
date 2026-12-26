@@ -322,6 +322,7 @@ async def generate_conclusion_chapter_summary(
             state,
             title,
             summary_text,
+            overwrite_existing=not summary_result.get("is_fallback", False),
         )
         summary_stored = True
 
@@ -1529,7 +1530,13 @@ async def generate_chapter_summary_background(
         title = summary_result.get("title", "Chapter Summary")
         summary_text = summary_result.get("summary", "Summary not available")
 
-        await _store_summary_safe(previous_chapter, state, title, summary_text)
+        await _store_summary_safe(
+            previous_chapter,
+            state,
+            title,
+            summary_text,
+            overwrite_existing=not summary_result.get("is_fallback", False),
+        )
         
         logger.info(f"[PERFORMANCE] Completed background chapter summary generation for chapter {previous_chapter.chapter_number}")
     except Exception as e:

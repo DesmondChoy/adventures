@@ -560,7 +560,11 @@ class GeminiService(BaseLLMService):
                     **log_context,
                 },
             )
-            return ""  # Return empty string on error
+            # ChapterManager retries failed requests via streaming. Visual
+            # extraction uses empty text to trigger its protagonist fallback.
+            if use_case == "chapter_summary":
+                raise
+            return ""
 
     async def generate_with_prompt(
         self,
