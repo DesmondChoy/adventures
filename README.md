@@ -127,6 +127,10 @@ summary experience.
    npx supabase db push
    ```
 
+   Existing projects need the [start_adventure migration](supabase/migrations/20261226010000_start_adventure.sql)
+   before running this version. It adds a PostgreSQL function that the server
+   calls with the service role to create a playable adventure.
+
 6. Start the app:
 
    ```bash
