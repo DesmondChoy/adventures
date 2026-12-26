@@ -13,6 +13,7 @@ export class WebSocketManager {
         this.maxDelayMs = 30000;
         this.adventureId = null;
         this.adventureIdToResume = null;
+        this.pendingStart = null;
     }
 
     getWebSocketUrl() {
@@ -57,6 +58,7 @@ export class WebSocketManager {
 
     setAdventureId(id) {
         this.adventureId = id;
+        this.pendingStart = null;
     }
 
     getAdventureId() {
@@ -111,6 +113,7 @@ export class WebSocketManager {
     setupConnectionHandlers() {
         const savedState = this.stateManager.loadState();
         const connection = this.connection;
+        this.pendingStart = null;
         const uiModulePromise = import('./uiManager.js');
         const stateModulePromise = import('./stateManager.js');
 
@@ -120,6 +123,7 @@ export class WebSocketManager {
             try {
                 const uiModule = await uiModulePromise;
                 const { manageState } = await stateModulePromise;
+                if (this.connection !== connection) return;
                 const loaderFns = window.loaderFunctions || {};
                 const setLoaderStep = uiModule.setLoaderStep || loaderFns.setLoaderStep || (() => {});
 
@@ -130,22 +134,19 @@ export class WebSocketManager {
                         choice: 'resume_specific_adventure',
                         adventure_id_to_resume: this.adventureIdToResume
                     }));
-                } else if (savedState) {
-                    connection.send(JSON.stringify({
-                        state: savedState,
-                        choice: 'start'
-                    }));
                 } else {
                     const storyCategoryEl = document.getElementById('storyCategory');
                     const lessonTopicEl = document.getElementById('lessonTopic');
-                    const initialState = manageState('initialize', {
+                    const initialState = savedState || manageState('initialize', {
                         storyCategory: storyCategoryEl ? storyCategoryEl.value : (sessionStorage.getItem('resume_story_category') || ''),
                         lessonTopic: lessonTopicEl ? lessonTopicEl.value : (sessionStorage.getItem('resume_lesson_topic') || '')
                     });
-                    connection.send(JSON.stringify({
-                        state: initialState,
-                        choice: 'start'
-                    }));
+                    // Only this connection has the server's pending creation ID.
+                    this.pendingStart = {
+                        message: JSON.stringify({ state: initialState, choice: 'start' }),
+                        failed: false
+                    };
+                    connection.send(this.pendingStart.message);
                 }
             } catch (error) {
                 console.error('WebSocket open handler failed:', error);
@@ -157,6 +158,14 @@ export class WebSocketManager {
         };
 
         connection.onclose = async (event) => {
+            if (this.connection !== connection) return;
+            if (this.pendingStart?.failed) {
+                // A reconnect would use a new creation ID after an ambiguous save.
+                this.pendingStart = null;
+                const uiModule = await uiModulePromise;
+                uiModule.showReaderRecovery('The connection closed. Return home to check your saved progress.');
+                return;
+            }
             if (!event.wasClean) {
                 console.error('WebSocket connection died unexpectedly. Code:', event.code, 'Reason:', event.reason);
                 this.handleDisconnect();
@@ -168,6 +177,7 @@ export class WebSocketManager {
         };
 
         connection.onerror = async (error) => {
+            if (this.connection !== connection || this.pendingStart?.failed) return;
             console.error('WebSocket Error: ', error);
             const uiModule = await uiModulePromise.catch(() => ({}));
             const loaderFns = window.loaderFunctions || {};
@@ -177,7 +187,21 @@ export class WebSocketManager {
 
         connection.onmessage = async (event) => {
             const uiModule = await uiModulePromise;
+            if (this.connection !== connection) return;
             uiModule.handleMessage(event);
+        };
+    }
+
+    prepareInitialSaveRetry() {
+        const start = this.pendingStart;
+        if (!start) return null;
+
+        const connection = this.connection;
+        start.failed = true;
+        return () => {
+            if (this.pendingStart !== start || connection.readyState !== WebSocket.OPEN) return false;
+            connection.send(start.message);
+            return true;
         };
     }
 

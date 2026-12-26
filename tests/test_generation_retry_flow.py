@@ -138,8 +138,12 @@ async def test_failed_choice_has_one_generation_budget(turn, generate, failure):
     expected = 3 if failure in ("invalid", "timeout") else 1
     assert generate.await_count == expected
     assert len(state.chapters) == before
-    assert _frames(websocket) == ["adventure_status", "chapter_update"]
-    websocket.send_text.assert_awaited_once()  # Only the router's failure message.
+    assert _frames(websocket) == ["adventure_status", "chapter_update", "error"]
+    failure = websocket.send_json.await_args.args[0]
+    assert failure["code"] == "generation_failed"
+    assert "retry_action" not in failure
+    websocket.send_text.assert_not_awaited()
+    websocket.close.assert_awaited_once_with(code=1000)
 
 
 async def test_transient_provider_errors_stop_after_three_http_requests(
@@ -206,7 +210,9 @@ async def test_append_failure_after_choices_never_replays_generation(
         "chapter_update",
         "replace_content",
         "choices",
+        "error",
     ]
+    assert websocket.send_json.await_args.args[0]["code"] == "generation_failed"
     assert len(state.chapters) == before
 
 

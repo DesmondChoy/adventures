@@ -347,6 +347,7 @@ let typewriterTimeout = null;
 // Progress tracking for loader
 let currentLoaderStep = 0;
 let loaderTimeoutId = null;
+let loaderTransitionId = null;
 const LOADER_TIMEOUT_MS = 90000; // 90 seconds timeout
 
 // Fetch loading phrases from API
@@ -626,8 +627,9 @@ export function showLoader() {
         startPhraseRotation();
     }
 
-    // Use setTimeout to ensure the transition works
-    setTimeout(() => {
+    // A quick retry can finish before the previous fade-out ends.
+    clearTimeout(loaderTransitionId);
+    loaderTransitionId = setTimeout(() => {
         overlay.classList.add('active');
     }, 0);
 }
@@ -650,7 +652,8 @@ export function hideLoader() {
     overlay.classList.remove('active');
 
     // Wait for transition to complete before hiding
-    setTimeout(() => {
+    clearTimeout(loaderTransitionId);
+    loaderTransitionId = setTimeout(() => {
         overlay.classList.add('hidden');
         resetLoaderState();
     }, 300);
@@ -1609,6 +1612,45 @@ export function displaySummaryComplete(state) {
     document.getElementById('choicesContainer').innerHTML = buttonsHtml;
 }
 
+// A failed first save has no chapter choices. Keep recovery in the reader,
+// independent of the loader's reconnect button and its timeout.
+export function showReaderRecovery(message, retryStart = null) {
+    cancelChapterImageSoftHold();
+    const panel = document.createElement('div');
+    panel.id = 'readerRecovery';
+    panel.className = 'loader-error';
+    const notice = document.createElement('p');
+    notice.className = 'loader-error-message';
+    notice.setAttribute('role', 'alert');
+    notice.textContent = message;
+    panel.append(notice);
+
+    if (retryStart) {
+        const retry = document.createElement('button');
+        retry.className = 'loader-retry-btn';
+        retry.textContent = 'Try Again';
+        retry.addEventListener('click', () => {
+            retry.disabled = true;
+            // Keep the link below the pointer during a double click.
+            if (retryStart()) {
+                retry.textContent = 'Saving…';
+                notice.textContent = 'Waiting for confirmation from the server.';
+            } else {
+                retry.remove();
+                notice.textContent = 'The connection closed. Return home to check your saved progress.';
+            }
+        }, { once: true });
+        panel.append(retry);
+    }
+
+    const home = document.createElement('a');
+    home.href = '/';
+    home.textContent = 'Return home';
+    panel.append(home);
+    document.getElementById('choicesContainer').replaceChildren(panel);
+    (panel.querySelector('button') || home).focus();
+}
+
 // --- WebSocket Message Handler ---
 export async function handleMessage(event) {
     try {
@@ -1627,13 +1669,23 @@ export async function handleMessage(event) {
         if (data.type === 'hide_loader') {
             hideLoader();
         } else if (data.type === 'error' || data.type === 'save_failed') {
+            const initialSaveFailed = data.type === 'save_failed' && data.retryable === true
+                && data.retry_action === 'start';
+            const retryStart = initialSaveFailed
+                ? window.appState?.wsManager?.prepareInitialSaveRetry()
+                : null;
+            if (initialSaveFailed && !retryStart) return;
             hideLoader();
             const message = typeof data.message === 'string' && data.message.trim()
                 ? data.message
                 : data.type === 'save_failed'
                     ? "We couldn't sync your latest progress. Please try again."
                     : 'An unexpected error occurred. Please try again.';
-            showError(message);
+            if (retryStart || (data.type === 'error' && ['generation_failed', 'resume_failed'].includes(data.code))) {
+                showReaderRecovery(message, retryStart);
+            } else {
+                showError(message);
+            }
         } else if (data.type === 'story') {
             // When story content starts streaming, advance to step 3 and hide loader
             if (currentLoaderStep < 3) {
@@ -1709,6 +1761,12 @@ export async function handleMessage(event) {
             }
 
             if (data.type === 'adventure_created') {
+                const recovery = document.getElementById('readerRecovery');
+                if (recovery) {
+                    recovery.remove();
+                    showLoader();
+                    setLoaderStep(2);
+                }
                 startChapterOneTelemetry(data.adventure_id);
                 // The server started a fresh adventure. Discard chapters from a
                 // previously completed local adventure before the first choice.

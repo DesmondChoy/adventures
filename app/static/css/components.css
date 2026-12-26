@@ -977,6 +977,27 @@
     transform: scale(0.98);
 }
 
+#readerRecovery .loader-retry-btn {
+    color: white;
+    background: #0f766e;
+    text-align: center;
+}
+
+#readerRecovery .loader-retry-btn:disabled {
+    cursor: wait;
+    transform: none;
+}
+
+#readerRecovery a {
+    color: #115e59;
+    text-decoration: underline;
+}
+
+#readerRecovery :focus-visible {
+    outline: 3px solid #115e59;
+    outline-offset: 4px;
+}
+
 /* Mobile adjustments for loader */
 @media (max-width: 640px) {
     .loader-progress-steps {

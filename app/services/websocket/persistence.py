@@ -10,6 +10,7 @@ from app.services.state_storage_service import StateStorageService
 logger = logging.getLogger("story_app")
 
 STATE_SAVE_MAX_ATTEMPTS = 3
+INITIAL_SAVE_OPERATION = "initial adventure save"
 STATE_SAVE_RETRY_BASE_DELAY_SECONDS = 0.25
 STATE_SAVE_FAILED_MESSAGE = (
     "We couldn't sync your latest progress. Keep this tab open and try again "
@@ -23,6 +24,7 @@ async def store_state_with_retry(
     state_data: dict[str, Any],
     *,
     operation: str,
+    new_adventure_id: str | None = None,
     notify_client: bool = True,
     max_attempts: int | None = None,
     retry_delay_seconds: float = STATE_SAVE_RETRY_BASE_DELAY_SECONDS,
@@ -30,12 +32,12 @@ async def store_state_with_retry(
 ) -> str | None:
     """Persist state with bounded retries and report terminal failures.
 
-    New adventures receive a preallocated ID so creation retries upsert the same
-    record instead of creating duplicates.
+    The router supplies the same creation ID across start messages. Other
+    creation callers get a fresh ID scoped to this retry loop.
     """
     adventure_id = store_kwargs.get("adventure_id")
     if not adventure_id:
-        store_kwargs["new_adventure_id"] = str(uuid4())
+        store_kwargs["new_adventure_id"] = new_adventure_id or str(uuid4())
 
     attempts = max_attempts or STATE_SAVE_MAX_ATTEMPTS
 
@@ -67,14 +69,23 @@ async def store_state_with_retry(
 
     if notify_client:
         try:
-            await websocket.send_json(
-                {
-                    "type": "save_failed",
-                    "message": STATE_SAVE_FAILED_MESSAGE,
-                    "retryable": True,
-                }
-            )
-        except (WebSocketDisconnect, RuntimeError, ConnectionError) as notification_error:
+            failure = {
+                "type": "save_failed",
+                "message": STATE_SAVE_FAILED_MESSAGE,
+                "retryable": True,
+            }
+            # Only the initial save can be retried by sending another start.
+            if operation == INITIAL_SAVE_OPERATION and not adventure_id:
+                failure["message"] = (
+                    "We couldn't confirm your adventure was saved. Try again to continue."
+                )
+                failure["retry_action"] = "start"
+            await websocket.send_json(failure)
+        except (
+            WebSocketDisconnect,
+            RuntimeError,
+            ConnectionError,
+        ) as notification_error:
             logger.debug(
                 "Could not notify client about state persistence failure",
                 extra={

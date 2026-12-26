@@ -2,7 +2,7 @@ import asyncio
 import logging
 from collections import defaultdict
 from typing import Dict, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect, status
 
@@ -19,7 +19,10 @@ from app.services.websocket import (
     process_choice,
     send_story_complete,
 )
-from app.services.websocket.persistence import store_state_with_retry
+from app.services.websocket.persistence import (
+    INITIAL_SAVE_OPERATION,
+    store_state_with_retry,
+)
 from app.services.websocket.stream_handler import (
     stream_chapter_content,
 )
@@ -89,6 +92,15 @@ def _client_state_matches_server(validated_state: object, current_state: object)
         if not isinstance(client_content, str) or client_content != server_content:
             return False
     return True
+
+
+async def _resume_failed(websocket: WebSocket) -> None:
+    await websocket.send_json({
+        "type": "error",
+        "code": "resume_failed",
+        "message": "We couldn't load your saved progress. Please try again from home.",
+    })
+    await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
 
 
 async def websocket_ping_task(websocket: WebSocket, stop_event: asyncio.Event):
@@ -310,67 +322,20 @@ async def story_websocket(
                 )
                 connection_data["adventure_id"] = None  # Clear it
 
-        if (
-            not loaded_state_from_storage
-        ):  # If not resuming specific or specific resumption failed
+        if not loaded_state_from_storage:
             active_adventure_id = None
-            # Check for existing active adventure (original logic)
-            if connection_data.get("user_id"):
+            # A read failure cannot authorize replacing an existing adventure.
+            # Authenticated players are always looked up by user ID alone.
+            if user_id or client_uuid:
+                owner = {"user_id": user_id} if user_id else {"client_uuid": client_uuid}
                 try:
-                    active_adventure_id = (
-                        await state_storage_service.get_active_adventure_id(
-                            user_id=connection_data["user_id"],
-                            story_category=story_category,
-                            lesson_topic=lesson_topic,
-                        )
+                    active_adventure_id = await state_storage_service.get_active_adventure_id(
+                        **owner, story_category=story_category, lesson_topic=lesson_topic
                     )
-                    if active_adventure_id:
-                        logger.info(
-                            f"Found active adventure {active_adventure_id} for user_id {connection_data['user_id']}"
-                        )
-                    else:
-                        logger.info(
-                            f"No active adventure found for user_id {connection_data['user_id']}. Will check client_uuid if present."
-                        )
-                except Exception as e:
-                    logger.error(
-                        f"Error checking active adventure by user_id {connection_data['user_id']}: {e}"
-                    )
-
-            # SECURITY FIX: Only fall back to client_uuid if user is NOT authenticated
-            if (
-                not active_adventure_id
-                and client_uuid
-                and not connection_data.get("user_id")
-            ):
-                try:
-                    active_adventure_id = (
-                        await state_storage_service.get_active_adventure_id(
-                            client_uuid=client_uuid,
-                            story_category=story_category,
-                            lesson_topic=lesson_topic,
-                        )
-                    )
-                    if active_adventure_id:
-                        logger.info(
-                            f"Found active adventure {active_adventure_id} for client_uuid {client_uuid} (guest user)"
-                        )
-                    else:
-                        logger.info(
-                            f"No active adventure found for client_uuid {client_uuid} either."
-                        )
-                except Exception as e:
-                    logger.error(
-                        f"Error checking active adventure by client_uuid {client_uuid}: {e}"
-                    )
-            elif (
-                not active_adventure_id
-                and client_uuid
-                and connection_data.get("user_id")
-            ):
-                logger.info(
-                    f"User {connection_data['user_id']} is authenticated - skipping client_uuid fallback for security"
-                )
+                except Exception:
+                    logger.exception("Could not check for an active adventure")
+                    await _resume_failed(websocket)
+                    return
 
             if active_adventure_id:
                 connection_data["adventure_id"] = active_adventure_id
@@ -393,7 +358,7 @@ async def story_websocket(
                             adventure_record, current_user_id, active_adventure_id
                         ):
                             logger.warning(
-                                f"Ownership mismatch for active adventure {active_adventure_id}. Treating as no adventure found."
+                                f"Ownership mismatch for active adventure {active_adventure_id}."
                             )
                             connection_data["adventure_id"] = None
                             stored_state = None
@@ -417,21 +382,12 @@ async def story_websocket(
                             lesson_topic = loaded_state_from_storage.metadata.get(
                                 "lesson_topic", lesson_topic
                             )
-                        else:
-                            logger.error(
-                                f"Failed to reconstruct state for active ID: {active_adventure_id}. Will create new."
-                            )
-                            connection_data["adventure_id"] = None
-                    else:
-                        logger.warning(
-                            f"No state found for active ID: {active_adventure_id}. Will create new."
-                        )
-                        connection_data["adventure_id"] = None
-                except Exception as e:
-                    logger.error(
-                        f"Error loading state for active adventure {active_adventure_id}: {e}"
-                    )
-                    connection_data["adventure_id"] = None
+                except Exception:
+                    logger.exception("Could not restore active adventure %s", active_adventure_id)
+                if not loaded_state_from_storage:
+                    logger.warning("Could not resume active adventure %s", active_adventure_id)
+                    await _resume_failed(websocket)
+                    return
             else:  # No active_adventure_id found by any means
                 logger.info(
                     f"No active adventure found for user_id {connection_data.get('user_id')} or client_uuid {client_uuid}. A new adventure will be created on first client message."
@@ -511,7 +467,6 @@ async def story_websocket(
                                 resumption_chapter_number=chapter_to_display_data.chapter_number,
                                 resumption_chapter_type=chapter_to_display_data.chapter_type,
                             )
-                            connection_data["resumed_session_just_sent_chapter"] = True
                         else:
                             logger.warning(
                                 f"Could not prepare resumption_content_dict for chapter {chapter_to_display_data.chapter_number}."
@@ -525,9 +480,7 @@ async def story_websocket(
                         f"Calculated chapter_number_to_resume_display ({chapter_number_to_resume_display}) is out of bounds."
                     )
             else:
-                logger.warning(
-                    "Loaded state has no chapters, cannot determine chapter to resume."
-                )
+                logger.info("Resuming a saved start before Chapter 1")
         else:
             default_story_length = AdventureState.model_fields["story_length"].default
 
@@ -542,6 +495,9 @@ async def story_websocket(
         ping_task = asyncio.create_task(websocket_ping_task(websocket, ping_stop_event))
         logger.debug("Started WebSocket ping task for keep-alive")
 
+        # A timeout can follow a committed write. Keep the original plan and
+        # server-issued ID together until acknowledged, local to this socket.
+        pending_start: tuple[str, AdventureState] | None = None
         while True:
             try:
                 data = await websocket.receive_json()
@@ -556,50 +512,16 @@ async def story_websocket(
             validated_state = data.get("state")
             choice_data = data.get("choice")
             choice_id = _get_choice_id(choice_data)
-            requested_resume_id = data.get("adventure_id_to_resume")
-            connected_adventure_id = connection_data.get("adventure_id")
-
-            is_specific_resume_handshake = (
-                choice_id is not None
-                and choice_id.lower() == "resume_specific_adventure"
-                and requested_resume_id is not None
-                and connected_adventure_id is not None
-                and str(requested_resume_id) == str(connected_adventure_id)
-            )
-            if is_specific_resume_handshake:
-                current_state = state_manager.get_current_state()
-                if (
-                    current_state
-                    and current_state.chapters
-                    and len(current_state.chapters) == current_state.story_length
-                    and current_state.chapters[-1].chapter_type
-                    == ChapterType.CONCLUSION
-                ):
-                    logger.info(
-                        "Specific resume restored a completed CONCLUSION chapter",
-                        extra={"adventure_id": connected_adventure_id},
-                    )
-                    await send_story_complete(
-                        websocket=websocket,
-                        state=current_state,
-                        connection_data=connection_data,
-                        already_streamed=False,
-                        story_category=story_category,
-                        lesson_topic=lesson_topic,
-                        is_resumption=True,
-                    )
-                    connection_data.pop("resumed_session_just_sent_chapter", None)
-                    continue
-
-            if connection_data.get("resumed_session_just_sent_chapter"):
-                if choice_id and choice_id.lower() == "start":
-                    logger.info(
-                        "Ignoring initial 'start' message from client after successful chapter resumption."
-                    )
-                    connection_data["resumed_session_just_sent_chapter"] = False
-                    continue
-
-            if not validated_state:
+            if choice_id == "resume_specific_adventure":
+                if not loaded_state_from_storage or str(
+                    data.get("adventure_id_to_resume")
+                ) != str(connection_data["adventure_id"]):
+                    await _resume_failed(websocket)
+                    return
+                # A saved start may have no chapter yet if generation failed.
+                # Use the same handshake as automatic resume, with server state.
+                choice_id = choice_data = "start"
+            elif not validated_state:
                 logger.error("Missing state in message")
                 await websocket.send_text(
                     "<Current image unavailable after reconnecting>"
@@ -613,175 +535,105 @@ async def story_websocket(
             try:
                 current_state = state_manager.get_current_state()
                 if current_state is None:
-                    if connection_data["adventure_id"]:
-                        logger.warning(
-                            f"State is None but adventure_id {connection_data['adventure_id']} exists. Re-initializing."
-                        )
-                        connection_data["adventure_id"] = None
-                    total_chapters = AdventureState.model_fields[
-                        "story_length"
-                    ].default
-                    try:
-                        state = state_manager.initialize_state(
-                            total_chapters, lesson_topic, story_category, difficulty
-                        )
-                        if client_uuid and state.metadata is not None:
+                    if choice_id != "start":
+                        logger.warning("Ignoring choice before adventure creation")
+                        continue
+                    if pending_start is None:
+                        try:
+                            state = state_manager.initialize_state(
+                                AdventureState.model_fields["story_length"].default,
+                                lesson_topic,
+                                story_category,
+                                difficulty,
+                            )
+                        except ValueError as e:
+                            logger.error("Error initializing state: %s", e)
+                            await websocket.send_text(f"Error initializing state: {e}")
+                            await websocket.close(code=status.WS_1001_GOING_AWAY)
+                            return
+                        if client_uuid:
                             state.metadata["client_uuid"] = client_uuid
-                        if attribution and state.metadata is not None:
+                        if attribution:
                             state.metadata["attribution"] = attribution
-                        logger.info(
-                            "Initialized adventure state",
-                            extra={
+                        pending_start = (str(uuid4()), state)
+                        state_manager.state = None
+
+                    creation_id, state = pending_start
+                    adventure_id = await store_state_with_retry(
+                        state_storage_service,
+                        websocket,
+                        state.model_dump(mode="json"),
+                        operation=INITIAL_SAVE_OPERATION,
+                        new_adventure_id=creation_id,
+                        user_id=user_id,
+                        lesson_topic=lesson_topic,
+                    )
+                    if adventure_id is None:
+                        continue
+
+                    pending_start = None
+                    connection_data["adventure_id"] = adventure_id
+                    state.metadata["adventure_id"] = adventure_id
+                    state_manager.state = state
+                    try:
+                        await telemetry_service.log_event(
+                            event_name="adventure_started",
+                            adventure_id=UUID(adventure_id),
+                            user_id=user_id,
+                            metadata={
                                 "story_category": story_category,
                                 "lesson_topic": lesson_topic,
-                                "total_chapters": total_chapters,
                                 "difficulty": difficulty,
                                 "client_uuid": client_uuid,
+                                "attribution": attribution,
                             },
+                            chapter_type=None,
+                            chapter_number=None,
                         )
-                        try:
-                            logger.info(f"[WEBSOCKET ROUTER] About to save state via WebSocket router")
-                            current_state_debug = state_manager.get_current_state()
-                            if current_state_debug:
-                                logger.info(f"[WEBSOCKET ROUTER] State has {len(current_state_debug.chapters)} chapters")
-                                logger.info(f"[WEBSOCKET ROUTER] Current phase: {current_state_debug.current_storytelling_phase}")
-                            adventure_id = await store_state_with_retry(
-                                state_storage_service,
-                                websocket,
-                                state.model_dump(mode='json'),
-                                operation="initial adventure save",
-                                user_id=connection_data.get("user_id"),
-                                lesson_topic=lesson_topic,
-                            )
-                            if adventure_id is None:
-                                state_manager.state = None
-                                continue
-                            connection_data["adventure_id"] = adventure_id
-                            state.metadata["adventure_id"] = adventure_id
-                            logger.info(
-                                f"Stored new state with ID: {adventure_id} (user_id: {connection_data.get('user_id')})"
-                            )
-                            try:
-                                await telemetry_service.log_event(
-                                    event_name="adventure_started",
-                                    adventure_id=UUID(adventure_id)
-                                    if adventure_id
-                                    else None,
-                                    user_id=connection_data.get("user_id"),
-                                    metadata={
-                                        "story_category": story_category,
-                                        "lesson_topic": lesson_topic,
-                                        "difficulty": difficulty,
-                                        "client_uuid": client_uuid,
-                                        "attribution": attribution,
-                                    },
-                                    chapter_type=None,
-                                    chapter_number=None,
-                                )
-                                logger.info(
-                                    f"Logged 'adventure_started' event for adventure ID: {adventure_id}"
-                                )
-                            except Exception as tel_e:
-                                logger.error(
-                                    f"Error logging 'adventure_started' event: {tel_e}"
-                                )
-                            await websocket.send_json(
-                                {
-                                    "type": "adventure_created",
-                                    "adventure_id": adventure_id,
-                                    "current_chapter": 1,
-                                    "total_chapters": state.story_length
-                                }
-                            )
-                        except Exception as e:
-                            logger.error(f"Error storing initial state: {e}")
-                            state_manager.state = None
-                            continue
-                    except ValueError as e:
-                        error_message = f"Error initializing state: {e}"
-                        logger.error(error_message)
-                        await websocket.send_text(error_message)
-                        await websocket.close(code=status.WS_1001_GOING_AWAY)
-                        return
-                else:
-                    is_reveal_summary_choice = bool(
-                        choice_id and choice_id.lower() == "reveal_summary"
-                    )
-
-                    # Client state is diagnostic only. AdventureState remains the
-                    # source of truth for every choice, including summary reveal.
-                    if is_reveal_summary_choice:
-                        logger.info(
-                            "Skipping client state overwrite for reveal_summary",
-                            extra={
-                                "adventure_id": connection_data.get("adventure_id"),
-                                "server_chapters": len(current_state.chapters)
-                                if current_state
-                                else 0,
-                                "client_chapters": len(validated_state.get("chapters", []))
-                                if isinstance(validated_state, dict)
-                                else 0,
-                            },
+                    except Exception as tel_e:
+                        logger.error(
+                            "Error logging 'adventure_started' event: %s", tel_e
                         )
-                        state = current_state
-                    else:
-                        if not _client_state_matches_server(
-                            validated_state, current_state
-                        ):
-                            logger.warning(
-                                "Ignoring mismatched client adventure state",
-                                extra={
-                                    "adventure_id": connection_data.get(
-                                        "adventure_id"
-                                    ),
-                                    "server_chapter_count": len(
-                                        current_state.chapters
-                                    ),
-                                    "client_chapter_numbers": [
-                                        chapter.get("chapter_number")
-                                        for chapter in validated_state.get(
-                                            "chapters", []
-                                        )
-                                        if isinstance(chapter, dict)
-                                    ]
-                                    if isinstance(validated_state, dict)
-                                    else [],
-                                },
-                            )
-                        state = current_state
-
-                if state is None:
-                    logger.error("State is None after initialization/update.")
-                    await websocket.send_text(
-                        "An error occurred. Please restart the adventure."
+                    await websocket.send_json(
+                        {
+                            "type": "adventure_created",
+                            "adventure_id": adventure_id,
+                            "current_chapter": 1,
+                            "total_chapters": state.story_length,
+                        }
                     )
+                elif choice_id == "start" and current_state.chapters:
+                    # A reconnect or a delayed retry cannot answer a chapter.
+                    # The regular chapter was replayed on connection. A resumed
+                    # conclusion still needs its Memory Lane controls.
+                    if (
+                        len(current_state.chapters) == current_state.story_length
+                        and current_state.chapters[-1].chapter_type
+                        == ChapterType.CONCLUSION
+                    ):
+                        await send_story_complete(
+                            websocket=websocket,
+                            state=current_state,
+                            connection_data=connection_data,
+                            already_streamed=False,
+                            story_category=story_category,
+                            lesson_topic=lesson_topic,
+                            is_resumption=True,
+                        )
                     continue
-                current_state = state
-
-                if (
-                    current_state
-                    and current_state.chapters
-                    and len(current_state.chapters) == current_state.story_length
-                    and choice_id is not None
-                    and choice_id.lower() == "start"
-                    and current_state.chapters[-1].chapter_type
-                    == ChapterType.CONCLUSION
-                ):
-                    logger.info(
-                        f"Resumed at CONCLUSION chapter (Chapter {len(current_state.chapters)} of {current_state.story_length}). Client sent 'start'. Re-sending story_complete."
+                elif choice_id not in (
+                    "start",
+                    "reveal_summary",
+                ) and not _client_state_matches_server(validated_state, current_state):
+                    # Client snapshots are diagnostic only. process_choice
+                    # validates the action against the actual server chapter.
+                    logger.warning(
+                        "Ignoring mismatched client adventure state",
+                        extra={
+                            "adventure_id": connection_data["adventure_id"],
+                            "server_chapter_count": len(current_state.chapters),
+                        },
                     )
-                    await send_story_complete(
-                        websocket=websocket,
-                        state=current_state,
-                        connection_data=connection_data,
-                        already_streamed=False,
-                        story_category=story_category,
-                        lesson_topic=lesson_topic,
-                        is_resumption=True,
-                    )
-                    if "resumed_session_just_sent_chapter" in connection_data:
-                        del connection_data["resumed_session_just_sent_chapter"]
-                    continue
 
                 (
                     chapter_content,
@@ -878,9 +730,12 @@ async def story_websocket(
                 raise
             except Exception as e:
                 logger.error(f"Error generating chapter: {e}")
-                await websocket.send_text(
-                    "\n\nAn error occurred while generating the story. Please try again."
-                )
+                await websocket.send_json({
+                    "type": "error",
+                    "code": "generation_failed",
+                    "message": "We couldn't finish the chapter. Return home to resume your saved adventure.",
+                })
+                await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
                 break
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected")

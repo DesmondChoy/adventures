@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -54,6 +55,113 @@ class _TelemetryRecorder:
 
     async def log_event(self, **kwargs: Any) -> None:
         self.events.append(kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["lost_acks", "double_click", "stale_answer", "generation"]
+)
+async def test_first_save_recovery_on_one_socket(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A committed row can outlive all three lost responses and the next start."""
+    start = {"choice": "start", "state": {"chapters": []}}
+    stale = {"choice": {"chapter_number": 1, "id": "path_1"}, "state": start["state"]}
+    attempts = []
+    rows = {}
+    generated = []
+    telemetry = _TelemetryRecorder()
+
+    async def store(snapshot, *, adventure_id=None, new_adventure_id=None, **kwargs):
+        row_id = adventure_id or new_adventure_id
+        assert row_id
+        rows[row_id] = snapshot
+        if new_adventure_id:
+            attempts.append((row_id, snapshot))
+            if len(attempts) <= 3:
+                raise TimeoutError("commit succeeded, acknowledgement lost")
+        return row_id
+
+    async def generate(*, state_manager, connection_data, choice_data, **kwargs):
+        state = state_manager.get_current_state()
+        generated.append((connection_data["adventure_id"], choice_data))
+        if case == "generation":
+            raise RuntimeError("generation failed after save")
+        chapter = ChapterContent(content="Opening", choices=_story_choices())
+        state.chapters.append(
+            ChapterData(
+                chapter_number=len(state.chapters) + 1,
+                chapter_type=ChapterType.STORY,
+                content=chapter.content,
+                chapter_content=chapter,
+            )
+        )
+        return chapter, None, False, True
+
+    storage = SimpleNamespace(
+        get_active_adventure_id=AsyncMock(return_value=None),
+        store_state=AsyncMock(side_effect=store),
+    )
+    monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
+    monkeypatch.setattr(websocket_router, "TelemetryService", lambda: telemetry)
+    monkeypatch.setattr(websocket_router, "process_choice", generate)
+    monkeypatch.setattr(websocket_router, "stream_chapter_content", AsyncMock())
+    monkeypatch.setattr(
+        websocket_router,
+        "store_state_with_retry",
+        partial(websocket_router.store_state_with_retry, retry_delay_seconds=0),
+    )
+
+    async def play(*messages):
+        socket = _DummyWebSocket()
+        socket.receive_json = AsyncMock(
+            side_effect=[*messages, RuntimeError("client closed")]
+        )
+        socket.close = AsyncMock()
+        await websocket_router.story_websocket(
+            websocket=socket,
+            story_category="clockwork_sky_city",
+            lesson_topic="Astronomy",
+            client_uuid="guest-1",
+            difficulty=None,
+            token=None,
+            resume_adventure_id=None,
+        )
+        return socket
+
+    messages = [start, start]
+    if case == "stale_answer":
+        messages.insert(1, stale)
+    if case == "double_click":
+        messages.append(start)
+    socket = await play(*messages)
+    if case == "generation":
+        assert socket.json_messages[-1].get("code") == "generation_failed"
+        assert "retry_action" not in socket.json_messages[-1]
+        socket.close.assert_awaited_once_with(code=1000)
+        assert len(generated) == 1
+        return
+
+    assert [choice for _, choice in generated] == ["start"]
+    assert len(rows) == 1
+    assert len(attempts) == 4 and attempts == [attempts[0]] * 4
+    row_id = attempts[0][0]
+    assert generated == [(row_id, "start")]
+    assert len(rows[row_id]["chapters"]) == 1
+    assert storage.store_state.await_count == 5
+    assert [e["event_name"] for e in telemetry.events] == ["adventure_started"]
+    assert [msg["type"] for msg in socket.json_messages] == [
+        "adventure_status",
+        "save_failed",
+        "adventure_created",
+    ]
+    assert socket.json_messages[1]["retry_action"] == "start"
+    assert socket.json_messages[2]["adventure_id"] == row_id
+    if case == "lost_acks":
+        # An independent start for the same guest does not inherit the old key.
+        await play(start)
+        assert len(rows) == 2
+        assert generated[-1][0] != row_id
 
 
 def _story_choices() -> list[StoryChoice]:
@@ -166,6 +274,67 @@ async def test_explicit_resume_rejects_mismatched_database_owner(
             "total_chapters": 10,
         }
     ]
+
+
+@pytest.mark.parametrize("failure", ["lookup", "load"])
+@pytest.mark.parametrize("authenticated", [True, False])
+async def test_failed_resume_read_cannot_start_a_replacement(
+    monkeypatch, authenticated, failure
+):
+    storage = AsyncMock()
+    storage.get_active_adventure_id.return_value = "active"
+    if failure == "lookup":
+        storage.get_active_adventure_id.side_effect = TimeoutError()
+    else:
+        storage.get_adventure_record.return_value = None
+    monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
+    monkeypatch.setattr(websocket_router, "TelemetryService", object)
+    monkeypatch.setattr(
+        websocket_router,
+        "verify_supabase_access_token",
+        AsyncMock(return_value=uuid4()),
+    )
+    websocket = _DummyWebSocket()
+    websocket.close = AsyncMock()
+    await websocket_router.story_websocket(
+        websocket,
+        "forest",
+        "maps",
+        "guest",
+        None,
+        "token" if authenticated else None,
+        None,
+    )
+    assert [m.get("code") for m in websocket.json_messages] == ["resume_failed"]
+    websocket.close.assert_awaited_once_with(code=1000)
+    storage.store_state.assert_not_awaited()
+
+
+async def test_specific_resume_of_saved_start_generates_first_chapter_once(monkeypatch):
+    """The first save succeeded but generation stopped before any chapter was saved."""
+    storage = AsyncMock()
+    storage.get_adventure_record.return_value = {
+        "state_data": _build_state([]).model_dump(mode="json")
+    }
+    monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
+    monkeypatch.setattr(websocket_router, "TelemetryService", object)
+    generate = AsyncMock(return_value=(None, None, False, False))
+    monkeypatch.setattr(websocket_router, "process_choice", generate)
+    websocket = _DummyWebSocket()
+    websocket.receive_json = AsyncMock(
+        side_effect=[
+            {"choice": "resume_specific_adventure", "adventure_id_to_resume": "saved"},
+            RuntimeError("closed"),
+        ]
+    )
+    await websocket_router.story_websocket(
+        websocket, "forest", "maps", "guest", None, None, "saved"
+    )
+    generate.assert_awaited_once()
+    assert generate.await_args.kwargs["choice_data"] == "start"
+    assert generate.await_args.kwargs["connection_data"]["adventure_id"] == "saved"
+    storage.store_state.assert_not_awaited()
+    assert websocket.text_messages == []
 
 
 @pytest.mark.asyncio

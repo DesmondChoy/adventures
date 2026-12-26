@@ -334,6 +334,33 @@ concurrent-connection limit per client IP.
 To continue an existing adventure, connect with `resume_adventure_id` and
 send choices over the WebSocket. The server saves the resulting progress.
 
+### Saving and retrying an adventure
+
+The reader sends each choice with `id`, `text` and `chapter_number`. The server
+checks the number and the offered option against the current unanswered chapter
+before grading or generating anything. Simulation messages can omit the number
+when `chosen_path` and `choice_text` match a current option. An unnumbered
+message cannot distinguish identical options on different chapters.
+
+Confirming a different adventure keeps the previous save available until the
+new row commits. PostgreSQL creates the row and retires earlier incomplete
+rows for the same user in one transaction. This includes anonymous users with
+a Supabase user ID. A guest without a user ID retires no other saves. Choosing
+**Start Fresh** on the landing page still explicitly abandons the selected save.
+A failed lookup stops the start so the player can check again.
+
+The server reserves an ID and a story plan for the first `start` on a socket.
+After three unsuccessful attempts it sends `save_failed` with
+`retryable: true` and `retry_action: "start"`. **Try Again** resends the start
+on that socket. A lost acknowledgement can leave a committed row, so a retry
+checks the saved ID, owner and contents before accepting it. Only a confirmed
+save allows Chapter 1 to begin. If the connection closes during recovery, the
+reader offers **Return home** to check saved progress.
+
+Generation errors also direct the player home. A saved start with no chapters
+can resume at Chapter 1. Later save failures keep the current choices available.
+At the ending, another Memory Lane click retries only the summary save.
+
 ## Repository Layout
 
 - `app/`
