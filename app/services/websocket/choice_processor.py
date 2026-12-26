@@ -1137,68 +1137,10 @@ async def process_non_start_choice(
     state.deferred_task_factories.append(create_visual_extraction_task)
     logger.info("[PERFORMANCE] Character visual extraction deferred, continuing with next chapter generation")
     
-    # Skip synchronous visual extraction for now - it will happen after streaming
-    # No need to process visual extraction results here since it's deferred
-
     state.current_chapter_id = chosen_path
-
-    # Calculate new chapter number and update story phase
-    new_chapter_number = len(state.chapters) + 1
-    chapter_type = state.planned_chapter_types[new_chapter_number - 1]
-    if not isinstance(chapter_type, ChapterType):
-        chapter_type = ChapterType(chapter_type)
-
-    # Update the storytelling phase based on the new chapter number
-    state.current_storytelling_phase = ChapterManager.determine_story_phase(
-        new_chapter_number, state.story_length
+    return await _generate_and_append_chapter(
+        state, state_manager, story_category, lesson_topic, websocket, is_start=False
     )
-
-    # Use live streaming generation instead of blocking collection
-    from .stream_handler import (
-        create_and_append_chapter_direct,
-        stream_chapter_with_live_generation,
-    )
-    
-    logger.info(f"[PERFORMANCE] Attempting live streaming for chapter {len(state.chapters) + 1}")
-    try:
-        content_to_stream, sampled_question, chapter_content = await stream_chapter_with_live_generation(
-            story_category, lesson_topic, state, websocket, state_manager
-        )
-        logger.info(f"[PERFORMANCE] Live streaming successful for chapter {len(state.chapters) + 1}")
-        
-        # Create and append chapter without additional streaming (already done)
-        new_chapter = await create_and_append_chapter_direct(
-            chapter_content, chapter_type, sampled_question, state, state_manager
-        )
-        
-        if not new_chapter:
-            return None, None, False, False
-            
-        # Check if story is complete - when we've reached the story length
-        is_story_complete = len(state.chapters) == state.story_length
-        
-        # Return with flag indicating content was already streamed live
-        return chapter_content, sampled_question, is_story_complete, True
-        
-    except Exception as e:
-        logger.error(f"[PERFORMANCE] Live streaming failed, falling back to traditional method: {e}")
-        
-        # Fallback to original blocking method
-        chapter_content, sampled_question = await generate_chapter(
-            story_category, lesson_topic, state
-        )
-
-        # Create and append new chapter
-        new_chapter = await create_and_append_chapter(
-            chapter_content, chapter_type, sampled_question, state_manager, websocket
-        )
-        if not new_chapter:
-            return None, None, False, False
-
-        # Check if story is complete - when we've reached the story length
-        is_story_complete = len(state.chapters) == state.story_length
-
-        return chapter_content, sampled_question, is_story_complete, False
 
 
 async def process_start_choice(
@@ -1209,70 +1151,55 @@ async def process_start_choice(
     websocket: Optional[WebSocket] = None,
     connection_data: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[ChapterContent], Optional[dict], bool, bool]:
-    """Process the start choice (first chapter) with live streaming."""
-    # Calculate new chapter number and update story phase
-    new_chapter_number = len(state.chapters) + 1
-    chapter_type = state.planned_chapter_types[new_chapter_number - 1]
-    if not isinstance(chapter_type, ChapterType):
-        chapter_type = ChapterType(chapter_type)
+    """Start the story. Visual extraction waits for the first agency choice."""
+    return await _generate_and_append_chapter(
+        state, state_manager, story_category, lesson_topic, websocket, is_start=True
+    )
 
-    # Update the storytelling phase based on the new chapter number
+
+async def _generate_and_append_chapter(
+    state: AdventureState,
+    state_manager: AdventureStateManager,
+    story_category: str,
+    lesson_topic: str,
+    websocket: WebSocket | None,
+    *,
+    is_start: bool,
+) -> tuple[ChapterContent | None, dict | None, bool, bool]:
+    """Choose delivery once. Only the content generator retries a chapter."""
+    chapter_number = state.current_chapter_number
+    chapter_type = ChapterType(state.planned_chapter_types[chapter_number - 1])
     state.current_storytelling_phase = ChapterManager.determine_story_phase(
-        new_chapter_number, state.story_length
+        chapter_number, state.story_length
     )
 
-    # Use live streaming generation instead of blocking collection
-    from .stream_handler import (
-        create_and_append_chapter_direct,
-        stream_chapter_with_live_generation,
-    )
-    
-    logger.info("[PERFORMANCE] Attempting live streaming for Chapter 1")
-    try:
-        content_to_stream, sampled_question, chapter_content = await stream_chapter_with_live_generation(
-            story_category, lesson_topic, state, websocket, state_manager
-        )
-        logger.info("[PERFORMANCE] Live streaming successful for Chapter 1")
-        
-        # Create and append chapter without additional streaming (already done)
-        new_chapter = await create_and_append_chapter_direct(
-            chapter_content, chapter_type, sampled_question, state, state_manager
-        )
-        
-        if not new_chapter:
-            return None, None, False, False
-            
-        # Chapter 1 visual extraction is queued when its agency choice is
-        # processed, like every other completed chapter. Queuing it here too
-        # produced duplicate prompt/response pairs during Chapter 2.
-        is_story_complete = False
-        
-        # Return with flag indicating content was already streamed live
-        return chapter_content, sampled_question, is_story_complete, True
-        
-    except Exception as e:
-        logger.error(f"[PERFORMANCE] Live streaming failed for Chapter 1, falling back to traditional method: {e}")
-        
-        # Fallback to original blocking method
+    if websocket is None:
         chapter_content, sampled_question = await generate_chapter(
             story_category, lesson_topic, state
         )
-
-        # Create and append new chapter
         new_chapter = await create_and_append_chapter(
             chapter_content, chapter_type, sampled_question, state_manager, None
         )
+    else:
+        from .stream_handler import (
+            create_and_append_chapter_direct,
+            stream_chapter_with_live_generation,
+        )
 
-        if new_chapter:
-            logger.info(
-                "Chapter 1 fallback generation completed; visual extraction will be "
-                "queued when its choice is processed"
-            )
+        # A failure here can occur after the client has received prose or choices.
+        # Let the router handle it without generating a replacement chapter.
+        _, sampled_question, chapter_content = await stream_chapter_with_live_generation(
+            story_category, lesson_topic, state, websocket, state_manager
+        )
+        new_chapter = await create_and_append_chapter_direct(
+            chapter_content, chapter_type, sampled_question, state, state_manager
+        )
 
-        # No need to process previous chapter for start choice
-        is_story_complete = False
+    if new_chapter is None:
+        return None, None, False, False
 
-        return chapter_content, sampled_question, is_story_complete, False
+    is_story_complete = not is_start and len(state.chapters) == state.story_length
+    return chapter_content, sampled_question, is_story_complete, websocket is not None
 
 
 async def process_lesson_response(

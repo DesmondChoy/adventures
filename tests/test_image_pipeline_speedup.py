@@ -7,7 +7,7 @@ import base64
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from PIL import Image
@@ -132,9 +132,8 @@ async def test_openai_structured_chapter_uses_illustrated_schema_for_ch2_only(
 
     service = OpenAIService.__new__(OpenAIService)
     service.model = "gpt-5.6-luna"
-    service.client = SimpleNamespace(
-        responses=SimpleNamespace(parse=fake_parse)
-    )
+    service.client = MagicMock()
+    service.client.with_options.return_value.responses.parse = fake_parse
     monkeypatch.setattr(
         "app.services.llm.providers.build_prompt",
         lambda **_kwargs: ("sys", "usr"),

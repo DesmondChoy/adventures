@@ -96,6 +96,90 @@ def sqlite_storage() -> Iterator[SQLiteAdventureStorage]:
         storage.close()
 
 
+async def test_raw_adventure_read_corrects_an_old_helium_lesson(
+    sqlite_storage: SQLiteAdventureStorage,
+) -> None:
+    owner = uuid4()
+    payload = _build_completed_state().model_dump(mode="json")
+    old = {
+        "question": "Why does helium make your voice sound squeaky when you breathe it in?",
+        "explanation": "The effect is harmless.",
+        "is_correct": True,
+    }
+    payload["lesson_questions"] = [old]
+    state_id = await sqlite_storage.store_state(payload, user_id=owner)
+    with TestClient(_make_summary_app(sqlite_storage, owner)) as client:
+        response = client.get(f"/adventure/api/get-adventure-state/{state_id}")
+
+    assert response.status_code == 200
+    (lesson,) = response.json()["lesson_questions"]
+    assert "never inhale helium" in lesson["explanation"].lower()
+    assert lesson["is_correct"] is True
+    assert (await sqlite_storage.get_state(state_id))["lesson_questions"] == [old]
+
+
+@pytest.mark.parametrize("stale_field", ["chapters", "summary", "text"])
+async def test_http_snapshot_cannot_replace_server_progress(
+    sqlite_storage: SQLiteAdventureStorage, stale_field: str
+) -> None:
+    owner = uuid4()
+    state = _build_completed_state()
+    state_id = await sqlite_storage.store_state(
+        state.model_dump(mode="json"), user_id=owner, explicit_is_complete=True
+    )
+    before = await sqlite_storage.get_adventure_record(state_id)
+    stale = state.model_dump(mode="json")
+    if stale_field == "chapters":
+        stale["chapters"].pop()
+    elif stale_field == "summary":
+        stale["chapter_summaries"].clear()
+    else:
+        stale["chapters"][0]["content"] = "Older opening"
+
+    with TestClient(_make_summary_app(sqlite_storage, owner)) as client:
+        response = client.post(
+            "/adventure/api/store-adventure-state",
+            params={"adventure_id": state_id},
+            json=stale,
+        )
+
+    assert await sqlite_storage.get_adventure_record(state_id) == before
+    assert response.status_code == 409
+    assert sqlite_storage.row_count() == 1
+
+
+async def test_http_import_requires_authentication_and_an_omitted_id(
+    sqlite_storage: SQLiteAdventureStorage,
+) -> None:
+    owner = uuid4()
+    payload = _build_completed_state().model_dump(mode="json")
+    url = "/adventure/api/store-adventure-state"
+    with TestClient(_make_summary_app(sqlite_storage, None)) as client:
+        assert client.post(url, json=payload).status_code == 401
+    with TestClient(_make_summary_app(sqlite_storage, owner)) as client:
+        response = client.post(url, json=payload)
+        assert response.status_code == 200
+        state_id = response.json()["state_id"]
+        assert await sqlite_storage.is_adventure_owned_by_user(state_id, owner)
+        assert client.post(url, params={"adventure_id": ""}, json=payload).status_code == 422
+    with TestClient(_make_summary_app(sqlite_storage, uuid4())) as client:
+        denied = client.post(url, params={"adventure_id": state_id}, json=payload)
+        assert denied.status_code == 403
+    assert sqlite_storage.row_count() == 1
+
+
+@pytest.mark.parametrize("chapters", [[], [{"chapter_type": "story"}]])
+def test_unfinished_http_import_cannot_displace_the_resumable_game(
+    sqlite_storage: SQLiteAdventureStorage, chapters: list[dict]
+) -> None:
+    with TestClient(_make_summary_app(sqlite_storage, uuid4())) as client:
+        response = client.post(
+            "/adventure/api/store-adventure-state", json={"chapters": chapters}
+        )
+    assert response.status_code == 422
+    assert sqlite_storage.row_count() == 0
+
+
 @pytest.mark.asyncio
 async def test_summary_http_endpoint_normalizes_duplicate_state_id_against_real_db(
     sqlite_storage: SQLiteAdventureStorage,

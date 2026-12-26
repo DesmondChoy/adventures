@@ -278,7 +278,7 @@ def print_summary(tests_passed, analysis_passed, analysis_report):
     else:
         print("❌ Log analysis: FAILED TO RUN")
     
-    overall_status = tests_passed and (analysis_passed is not False)
+    overall_status = tests_passed and analysis_passed is True
     
     if overall_status:
         print("\n🎉 Overall result: SUCCESS")
@@ -306,6 +306,8 @@ async def main():
     parser.add_argument("--no-server", action="store_true", help="Don't start/stop server (assume already running)")
     
     args = parser.parse_args()
+    if not args.analyze_only and args.runs < 1:
+        parser.error("--runs must be positive")
     
     print("🧪 Adventure Testing & Analysis Suite")
     print("="*50)

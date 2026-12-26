@@ -44,15 +44,20 @@ This document outlines the plan for migrating the Summary Chapter feature from t
 
 ### Clean Up
 - Updated `tools/build_summary_app.py` to remove references to the experimental directory
-- Modified the build script to use the permanent location for both source and destination
-- Added comments explaining that the experimental directory has been removed
 - Updated this document to mark all tasks as complete
 
 ## Build Process
 
-The build process has been updated in `tools/build_summary_app.py` to:
-1. Use the permanent location `app/static/summary-chapter/` as both source and destination
-2. Remove all references to the experimental directory
-3. Add appropriate comments explaining the changes
+The repository includes the served summary page and its assets. To refresh them,
+use a separate React checkout with a `package.json` and run this command from
+the repository root.
 
-The migration is now complete, with all references to the experimental directory removed and the build script updated to reflect the new architecture.
+```bash
+python tools/build_summary_app.py --source-dir /path/to/summary-app --output-dir app/static/summary-chapter
+```
+
+The builder updates the module and stylesheet URLs in the existing page, keeping
+the state handler before the bundle and the button patch after it. The React
+build must reference one JavaScript entry and one stylesheet under
+`/adventure/assets/`. Omit `--output-dir` to leave the build in the React
+checkout's `dist/` directory.

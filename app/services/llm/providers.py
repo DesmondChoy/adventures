@@ -304,7 +304,10 @@ class OpenAIService(BaseLLMService):
         )
 
         try:
-            response = await self.client.responses.parse(**request)
+            # The chapter generator counts both transport and validation failures.
+            # Each attempt must issue only one request to the provider.
+            client = self.client.with_options(max_retries=0)
+            response = await client.responses.parse(**request)
             self._log_response_metadata(
                 response,
                 "story_generation",

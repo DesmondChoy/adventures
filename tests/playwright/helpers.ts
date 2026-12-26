@@ -1,13 +1,13 @@
 import { expect, type Page } from '@playwright/test';
 
-export async function installFakeSupabase(page: Page): Promise<void> {
+export async function installFakeSupabase(page: Page, anonymous = true): Promise<void> {
   await page.route('**/@supabase/supabase-js@2', async (route) => {
     await route.fulfill({
       contentType: 'application/javascript',
       body: `
         const testSession = {
           access_token: 'test-token',
-          user: { id: 'test-user-id', is_anonymous: true, email: '' }
+          user: { id: 'test-user-id', is_anonymous: ${anonymous}, email: '' }
         };
         window.supabase = {
           createClient() {

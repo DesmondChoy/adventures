@@ -14,7 +14,7 @@ from previous runs.
 Requirements:
 - uvicorn (pip install uvicorn)
 - fastapi (pip install fastapi)
-- The React summary app must be built (run tools/build_summary_app.py first)
+- The checked-in summary page and assets must be present in app/static/summary-chapter/
 - At least one simulation state file in logs/simulations/ directory
 
 Usage:
@@ -146,9 +146,9 @@ async def main(state_file: Optional[str] = None, port: int = 8001):
 
     if not os.path.exists(summary_page_path) or not os.path.exists(assets_path):
         print(
-            "ERROR: Summary page or assets not found. Please build the React app first by running:"
+            "ERROR: Restore the summary page and assets in app/static/summary-chapter/. "
+            "See the README utilities for instructions on refreshing the bundle."
         )
-        print("    python tools/build_summary_app.py")
         sys.exit(1)
 
     # Find a simulation state file if not provided

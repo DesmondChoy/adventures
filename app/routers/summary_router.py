@@ -1,16 +1,18 @@
-from fastapi import APIRouter, Request, HTTPException, Depends
-from fastapi.responses import FileResponse
-from typing import Optional
-import os
 import logging
+import os
 from pathlib import Path
+from typing import Optional
 from uuid import UUID
 
-from app.services.state_storage_service import StateStorageService
-from app.services.summary import SummaryService, StateNotFoundError, SummaryError
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse
+
+from app.auth.dependencies import get_current_user_id, get_current_user_id_optional
+from app.data.lesson_corrections import correct_saved_helium_lesson
+from app.services.state_storage_service import StateStorageService, has_final_chapter
+from app.services.summary import StateNotFoundError, SummaryError, SummaryService
 from app.services.telemetry_service import TelemetryService
 from app.utils.case_conversion import snake_to_camel_dict
-from app.auth.dependencies import get_current_user_id_optional, get_current_user_id
 
 # Configure logger
 logger = logging.getLogger("summary_router")
@@ -234,30 +236,27 @@ async def get_adventure_summary(
 @router.post("/api/store-adventure-state")
 async def store_adventure_state(
     state_data: dict,
-    adventure_id: Optional[str] = None,
+    adventure_id: UUID | None = None,
     user_id: UUID = Depends(get_current_user_id),
     summary_service: SummaryService = Depends(get_summary_service),
 ):
-    """Store adventure state and return a unique ID."""
+    """Import a finished adventure. Only the server may advance a saved adventure."""
     try:
-        if adventure_id:
-            owns_adventure = (
-                await summary_service.state_storage_service.is_adventure_owned_by_user(
-                    adventure_id, user_id
-                )
-            )
-            if not owns_adventure:
-                logger.warning(
-                    f"User {user_id} attempted to update non-owned adventure {adventure_id}"
-                )
+        if adventure_id is not None:
+            storage = summary_service.state_storage_service
+            if not await storage.is_adventure_owned_by_user(str(adventure_id), user_id):
                 raise HTTPException(status_code=403, detail="Access denied")
+            raise HTTPException(
+                status_code=409,
+                detail="Resume the saved adventure to continue it. HTTP imports cannot replace it.",
+            )
 
-        # Store the state with the service
-        state_id = await summary_service.store_adventure_state(
-            state_data,
-            adventure_id,
-            user_id=user_id,
-        )
+        if not has_final_chapter(state_data.get("chapters")):
+            raise HTTPException(
+                status_code=422,
+                detail="Imports must end with a conclusion or summary chapter.",
+            )
+        state_id = await summary_service.store_adventure_state(state_data, user_id=user_id)
         return {"state_id": state_id}
     except HTTPException:
         raise
@@ -283,7 +282,7 @@ async def get_adventure_state(
         )
 
         logger.info(f"User {user_id} successfully retrieved adventure state {state_id}")
-        return state_data
+        return correct_saved_helium_lesson(state_data)
     except HTTPException:
         # Re-raise HTTP exceptions (from validation)
         raise

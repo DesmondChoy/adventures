@@ -874,6 +874,8 @@ async def story_websocket(
                                 )
                     except Exception as e:
                         logger.error(f"Error updating state in Supabase: {e}")
+            except WebSocketDisconnect:
+                raise
             except Exception as e:
                 logger.error(f"Error generating chapter: {e}")
                 await websocket.send_text(

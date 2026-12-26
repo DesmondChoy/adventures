@@ -36,12 +36,16 @@ the current content library.
 
 1. Connects to `/ws/story/{story_category}/{lesson_topic}` on
    `localhost:8000`
-2. Sends the initial `"start"` choice with a planned 10-chapter structure
+2. Sends the initial state and `"start"` choice in a single message
 3. Streams all generated chapters and chooses from available options
-4. Processes the conclusion chapter
-5. Sends `"reveal_summary"` to trigger the summary flow
-6. Appends the summary chapter to the in-memory simulation state
-7. Writes the resulting state to disk for reuse by summary tools
+4. Requests `"reveal_summary"` with the latest state as soon as the server
+   sends `story_complete`
+5. Waits for `summary_ready` to confirm the save, then reads the summary text
+   from `summary_complete.state.current_chapter.content`
+6. Appends the summary chapter and validates the complete state before saving
+
+An error, disconnect or timeout before completion makes the command exit
+with a nonzero status. Only completed runs produce reusable state files.
 
 ## Output Files
 

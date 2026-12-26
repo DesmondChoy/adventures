@@ -9,6 +9,18 @@ from dotenv import load_dotenv
 logger = logging.getLogger("story_app")
 
 
+def has_final_chapter(chapters: object) -> bool:
+    """Use the same completion rule for imports and stored records."""
+    if not isinstance(chapters, list) or not chapters:
+        return False
+    if not isinstance(chapters[-1], dict):
+        return False
+    chapter_type = chapters[-1].get("chapter_type")
+    return isinstance(chapter_type, str) and chapter_type.lower() in (
+        "conclusion", "summary"
+    )
+
+
 class StateStorageService:
     """
     Service for storing and retrieving adventure state data using Supabase.
@@ -80,8 +92,6 @@ class StateStorageService:
             ):
                 extracted_lesson_topic = state_data["metadata"]["lesson_topic"]
 
-            is_complete = False
-            completed_chapter_count = 0
             client_uuid = None  # Keep this for extraction, but don't save to column
 
             # Extract story_category from metadata or selected_narrative_elements
@@ -172,15 +182,8 @@ class StateStorageService:
             if explicit_is_complete is not None:
                 is_complete = explicit_is_complete
                 logger.info(f"[STATE STORAGE] Using explicit_is_complete value: {is_complete}")
-            elif completed_chapter_count > 0:
-                last_chapter_type = chapters[-1].get("chapter_type", "").lower()
-                is_complete = last_chapter_type in ["conclusion", "summary"]
-                logger.info(
-                    f"[STATE STORAGE] Derived is_complete based on last chapter type ({last_chapter_type}): {is_complete}"
-                )
             else:
-                is_complete = False  # Default for new/empty adventures
-                logger.info(f"[STATE STORAGE] Defaulting is_complete to False for new/empty adventure.")
+                is_complete = has_final_chapter(chapters)
 
             # Prepare the record for insertion/update
             record = {
@@ -233,8 +236,8 @@ class StateStorageService:
                 )
                 return adventure_id
             else:
-                # This is a new adventure. If a user_id is provided, abandon ALL their old incomplete adventures.
-                if user_id:
+                # Only a new playable adventure replaces the user's active game.
+                if user_id and not is_complete:
                     abandon_success = await self._abandon_all_incomplete_adventures(
                         user_id
                     )

@@ -78,6 +78,14 @@ python tests/simulations/adventure_test_runner.py \
   --port 8000
 ```
 
+Each successful run must reach `story_complete`, request the summary with the
+latest server state, and receive both `summary_ready` with a saved state ID
+and `summary_complete` with summary text. Both scripts allow five minutes
+per chapter and 90 seconds for the summary. Pings keep the connection alive
+without extending those deadlines. The runner exits
+with a nonzero status if any run fails. The analysis wrapper also fails if
+it cannot analyze a log.
+
 ### Generate a reusable full-adventure state file
 
 `generate_all_chapters.py` is the handiest way to create a state JSON file that
@@ -91,8 +99,9 @@ python tests/simulations/generate_all_chapters.py \
 ```
 
 This script connects to `localhost:8000`, runs the full 10-chapter flow, sends
-`"reveal_summary"` after the conclusion chapter, and writes a
-`simulation_state_*.json` file under `logs/simulations/`.
+`"reveal_summary"` after the conclusion chapter, and writes a validated
+`simulation_state_*.json` file under `logs/simulations/` once the summary
+arrives. Incomplete runs exit with a nonzero status and produce no state file.
 
 ### Turn a saved state into summary data
 

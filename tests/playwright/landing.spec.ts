@@ -69,10 +69,12 @@ test('entry controls retain guest and Google authentication and closing invitati
 });
 
 test('returning users can still resume an existing adventure', async ({ page }) => {
+  await page.route('https://**', (route) => route.abort());
   await installLandingAuth(page, true);
   await page.route('**/api/user/current-adventure', (route) => route.fulfill({
     json: { adventure: {
       adventure_id: '11111111-1111-4111-8111-111111111111',
+      story_category_id: 'clockwork_sky_city',
       story_category: 'Clockwork Sky City',
       lesson_topic: 'Astronomy',
       current_chapter: 4,
@@ -85,9 +87,11 @@ test('returning users can still resume an existing adventure', async ({ page }) 
   }));
   await page.goto('/');
   await expect(page.locator('#resumeModal')).toBeVisible();
+  await expect(page.locator('#modalAdventureName')).toHaveText('Clockwork Sky City');
   await expect(page.locator('#modalProgress')).toHaveText('Chapter 4 out of 10');
   await page.getByRole('button', { name: 'Continue Adventure', exact: true }).click();
   await expect(page).toHaveURL(/\/select\?resume_adventure_id=11111111-1111-4111-8111-111111111111$/);
+  expect(await page.evaluate(() => sessionStorage.getItem('resume_story_category'))).toBe('clockwork_sky_city');
 });
 
 test('mobile has no horizontal overflow and brings artwork into the first screen', async ({ page }) => {

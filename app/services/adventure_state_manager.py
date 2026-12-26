@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
+from app.data.lesson_corrections import correct_saved_helium_lesson
 from app.models.story import (
     AdventureState,
     ChapterContent,
@@ -692,6 +693,7 @@ class AdventureStateManager:
 
         try:
             logger.info("Reconstructing AdventureState from stored data")
+            stored_state = correct_saved_helium_lesson(stored_state)
             logger.debug(f"Stored state keys: {list(stored_state.keys())}")
 
             # Ensure required narrative elements are present

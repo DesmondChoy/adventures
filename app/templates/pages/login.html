@@ -388,8 +388,8 @@
                 modalLessonTopic.textContent = adventureData.lesson_topic || 'N/A';
                 
                 // Store for /select page
-                if (adventureData.story_category) {
-                    sessionStorage.setItem('resume_story_category', adventureData.story_category);
+                if (adventureData.story_category_id) {
+                    sessionStorage.setItem('resume_story_category', adventureData.story_category_id);
                 }
                 if (adventureData.lesson_topic) {
                     sessionStorage.setItem('resume_lesson_topic', adventureData.lesson_topic);

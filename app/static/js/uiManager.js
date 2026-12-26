@@ -1044,21 +1044,25 @@ export async function startAdventure() {
     console.log('[CONFLICT DEBUG] Selected lesson:', selectedLessonTopic);
 
     if (currentActiveAdventureForConflictCheck) {
-        const activeStory = currentActiveAdventureForConflictCheck.story_category;
+        const activeStoryId = currentActiveAdventureForConflictCheck.story_category_id;
         const activeLesson = currentActiveAdventureForConflictCheck.lesson_topic;
+        const hasConflict = activeStoryId !== selectedCategory || activeLesson !== selectedLessonTopic;
 
-        console.log('[CONFLICT DEBUG] Active adventure details:', { activeStory, activeLesson });
-        console.log('[CONFLICT DEBUG] Will have conflict?', activeStory !== selectedCategory || activeLesson !== selectedLessonTopic);
+        console.log('[CONFLICT DEBUG] Active adventure details:', { activeStoryId, activeLesson });
+        console.log('[CONFLICT DEBUG] Will have conflict?', hasConflict);
 
-        if (activeStory !== selectedCategory || activeLesson !== selectedLessonTopic) {
+        if (hasConflict) {
             console.log('[CONFLICT DEBUG] Conflict detected! Showing conflict modal...');
             // Hide loader before showing modal so user can interact with it
             hideLoader();
             
             try {
+                const selectedName = document.querySelector(
+                    '#categoryCarousel [aria-selected="true"] .carousel-title'
+                )?.textContent || toTitleCase(selectedCategory);
                 const userConfirmedAbandonment = await showConflictConfirmationModal(
                     currentActiveAdventureForConflictCheck,
-                    { story_category: selectedCategory, lesson_topic: selectedLessonTopic }
+                    { story_category: selectedName, lesson_topic: selectedLessonTopic }
                 );
                 
                 console.log('[CONFLICT DEBUG] User confirmed abandonment:', userConfirmedAbandonment);
@@ -1106,6 +1110,8 @@ export async function startAdventure() {
             }
         } else { // No conflict, selections match the active adventure
             console.log('[CONFLICT DEBUG] No conflict - resuming existing adventure');
+            sessionStorage.setItem('resume_story_category', activeStoryId);
+            sessionStorage.setItem('resume_lesson_topic', activeLesson);
             if (window.appState?.wsManager) {
                  window.appState.wsManager.adventureIdToResume = currentActiveAdventureForConflictCheck.adventure_id;
             }

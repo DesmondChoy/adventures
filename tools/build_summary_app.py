@@ -2,18 +2,19 @@
 """
 Build script for the Summary Chapter React application.
 
-This script handles both development and production builds of the React app,
-ensuring the output is correctly placed in the expected location for serving.
+Production builds stay in the React checkout's dist/ directory by default.
+Use a separate checkout to update the served summary page and its assets.
 
 Usage:
     python tools/build_summary_app.py --mode [development|production]
-    python tools/build_summary_app.py --mode production --output-dir app/static/custom-location
+    python tools/build_summary_app.py --source-dir /path/to/summary-app --output-dir app/static/summary-chapter
     python tools/build_summary_app.py --mode production --skip-install
     python tools/build_summary_app.py --mode production --node-path /path/to/node --npm-path /path/to/npm
 
 Options:
     --mode              Build mode: 'development' or 'production' (default: production)
-    --output-dir        Directory where the built app should be placed (default: app/static/summary-chapter)
+    --source-dir        React checkout with package.json (default: app/static/summary-chapter)
+    --output-dir        Optionally copy the production build outside the checkout
     --skip-install      Skip npm dependency installation
     --verbose           Enable verbose output
     --node-path         Specify the path to the Node.js executable (useful if auto-detection fails)
@@ -21,11 +22,14 @@ Options:
 """
 
 import argparse
+import logging
 import os
+import re
+import shutil
 import subprocess
 import sys
-import shutil
-import logging
+import tempfile
+import time
 from pathlib import Path
 
 # Configure logging
@@ -36,10 +40,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("build_summary_app")
 
-# Constants
-# Note: The experimental directory has been removed as part of the migration.
-# The React app is now built directly from the permanent location.
-DEFAULT_OUTPUT_DIR = "app/static/summary-chapter"
+SUMMARY_DIR = Path(__file__).resolve().parents[1] / "app/static/summary-chapter"
 
 
 def check_node_npm():
@@ -171,123 +172,102 @@ def build_app(app_dir, mode="production", npm_path="npm", verbose=False):
         return False
 
 
+def _contains(parent: Path, child: Path) -> bool:
+    """Compare directory identities too, since resolve() can preserve case aliases."""
+    if child.is_relative_to(parent):
+        return True
+    return parent.exists() and any(
+        path.exists() and path.samefile(parent) for path in (child, *child.parents)
+    )
+
+
+def _build_paths(app_dir, output_dir):
+    """Keep npm's dist and any explicit copy destination in separate trees."""
+    source = Path(app_dir).resolve()
+    if (source / "dist").is_symlink():
+        raise ValueError(f"Refusing to build through a dist symlink in {source}")
+    if output_dir is None:
+        return source, None
+
+    if Path(output_dir).is_symlink():
+        raise ValueError(f"Refusing to copy into a symlink: {output_dir}")
+    destination = Path(output_dir).resolve()
+    if _contains(source, destination) or _contains(destination, source):
+        raise ValueError(
+            f"Output {destination} overlaps the React checkout {source}. "
+            "Omit --output-dir to keep the build in dist/."
+        )
+    return source, destination
+
+
+def _served_page(staged: Path, destination: Path) -> str:
+    """Keep the served page's script order and indexing policy across builds."""
+    shell = (destination / "index.html").read_text(encoding="utf-8")
+    generated = (staged / "index.html").read_text(encoding="utf-8")
+    for script in ("summary-state-handler.js", "react-app-patch.js"):
+        if not (destination / script).is_file() or script not in shell:
+            raise ValueError(f"Missing summary runtime script or reference: {script}")
+
+    # The checked-in page loads one module and one stylesheet from this mount.
+    for attribute, extension in (("src", "js"), ("href", "css")):
+        pattern = rf"""{attribute}=["']/adventure/assets/([\w.-]+\.{extension})["']"""
+        old = re.findall(pattern, shell)
+        new = re.findall(pattern, generated)
+        if len(old) != 1 or len(new) != 1 or not (staged / "assets" / new[0]).is_file():
+            raise ValueError(
+                f"Expected one .{extension} entry under /adventure/assets/"
+            )
+        shell = shell.replace(
+            f"/adventure/assets/{old[0]}", f"/adventure/assets/{new[0]}"
+        )
+    return shell
+
+
+def _publish_build(dist: Path, destination: Path) -> None:
+    """Stage files before replacing individual assets, with index.html last."""
+    if not (dist / "index.html").is_file():
+        raise ValueError(f"Missing build output: {dist / 'index.html'}")
+
+    destination.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination) as temp:
+        staged = Path(temp) / "dist"
+        shutil.copytree(dist, staged, symlinks=True, copy_function=shutil.copy2)
+        files = []
+        served = SUMMARY_DIR.exists() and destination.samefile(SUMMARY_DIR)
+        for path in staged.rglob("*"):
+            relative = path.relative_to(staged)
+            if path.is_symlink() or (destination / relative).is_symlink():
+                raise ValueError(f"Refusing to copy through a symlink: {relative}")
+            if not path.is_file() or relative == Path("index.html"):
+                continue
+            if not served or relative.parts[0] == "assets":
+                files.append(relative)
+
+        index = staged / "index.html"
+        if served:
+            index.write_text(_served_page(staged, destination), encoding="utf-8")
+        for relative in files:
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            (staged / relative).replace(target)
+        index.replace(destination / "index.html")
+
+
 def copy_build_output(app_dir, output_dir, max_retries=3):
-    """Copy the build output to the specified directory."""
-    build_dir = os.path.join(app_dir, "dist")
-
-    if not os.path.exists(build_dir):
-        logger.error(f"Build directory not found: {build_dir}")
-        return False
-
-    # Create output directory if it doesn't exist
-    os.makedirs(output_dir, exist_ok=True)
-
-    # Try multiple times with increasing delays
+    """Copy a completed build without clearing the destination or the checkout."""
     for attempt in range(max_retries):
         try:
-            # If this isn't the first attempt, wait before retrying
-            if attempt > 0:
-                delay = 2**attempt  # Exponential backoff: 1, 2, 4 seconds
-                logger.info(
-                    f"Retrying in {delay} seconds (attempt {attempt + 1}/{max_retries})..."
-                )
-                import time
-
-                time.sleep(delay)
-
-            logger.info(f"Cleaning output directory: {output_dir}")
-
-            # First try to remove the entire output directory and recreate it
-            try:
-                if os.path.exists(output_dir):
-                    shutil.rmtree(output_dir)
-                os.makedirs(output_dir, exist_ok=True)
-            except PermissionError:
-                logger.warning(
-                    "Could not remove entire directory, will try to remove individual files"
-                )
-                # If that fails, try to remove individual files
-                for item in os.listdir(output_dir):
-                    item_path = os.path.join(output_dir, item)
-                    try:
-                        if os.path.isfile(item_path):
-                            os.unlink(item_path)
-                        elif os.path.isdir(item_path):
-                            shutil.rmtree(item_path)
-                    except PermissionError:
-                        logger.warning(
-                            f"Could not remove {item_path}, will try to overwrite"
-                        )
-
-            logger.info(f"Copying files from {build_dir} to {output_dir}")
-
-            # Copy all files from build directory to output directory
-            for item in os.listdir(build_dir):
-                src = os.path.join(build_dir, item)
-                dst = os.path.join(output_dir, item)
-
-                if os.path.isdir(src):
-                    if os.path.exists(dst):
-                        try:
-                            shutil.rmtree(dst)
-                            shutil.copytree(src, dst)
-                        except (PermissionError, OSError) as e:
-                            logger.warning(
-                                f"Could not remove directory {dst}, will try to copy files individually: {e}"
-                            )
-                            # If we can't remove the directory, try to copy files individually
-                            for item_name in os.listdir(src):
-                                s = os.path.join(src, item_name)
-                                d = os.path.join(dst, item_name)
-                                try:
-                                    if os.path.isdir(s):
-                                        if os.path.exists(d):
-                                            try:
-                                                shutil.rmtree(d)
-                                            except (PermissionError, OSError):
-                                                logger.warning(
-                                                    f"Could not remove {d}, skipping"
-                                                )
-                                                continue
-                                        shutil.copytree(s, d)
-                                    else:
-                                        shutil.copy2(s, d)
-                                except (PermissionError, OSError) as e:
-                                    logger.warning(f"Could not copy {s} to {d}: {e}")
-                    else:
-                        shutil.copytree(src, dst)
-                else:
-                    try:
-                        shutil.copy2(src, dst)
-                    except (PermissionError, OSError) as e:
-                        logger.warning(f"Could not copy file {src} to {dst}: {e}")
-
-            logger.info(f"Build output copied to {output_dir}")
+            source, destination = _build_paths(app_dir, output_dir)
+            _publish_build(source / "dist", destination)
+            logger.info(f"Build output copied to {destination}")
             return True
-
-        except PermissionError as e:
-            logger.error(
-                f"Permission error copying files (attempt {attempt + 1}/{max_retries}): {e}"
-            )
-            if attempt == max_retries - 1:
-                logger.error("\nSuggestions to resolve permission issues:")
-                logger.error(
-                    "1. Close any applications that might be using files in the output directory"
-                )
-                logger.error("2. Run the script with administrator privileges")
-                logger.error(
-                    "3. Specify a different output directory with --output-dir"
-                )
-                logger.error(f"4. Manually delete the directory: {output_dir}")
-                return False
-
-        except Exception as e:
-            logger.error(
-                f"Failed to copy build output (attempt {attempt + 1}/{max_retries}): {e}"
-            )
-            if attempt == max_retries - 1:
-                return False
-
+        except PermissionError as exc:
+            logger.error(f"Permission error copying build output: {exc}")
+            if attempt + 1 < max_retries:
+                time.sleep(2 ** (attempt + 1))
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.error(f"Failed to copy build output: {exc}")
+            return False
     return False
 
 
@@ -321,9 +301,13 @@ def main():
         help="Build mode: 'development' or 'production' (default: production)",
     )
     parser.add_argument(
+        "--source-dir",
+        default=SUMMARY_DIR,
+        help=f"React checkout containing package.json (default: {SUMMARY_DIR})",
+    )
+    parser.add_argument(
         "--output-dir",
-        default=DEFAULT_OUTPUT_DIR,
-        help=f"Directory where the built app should be placed (default: {DEFAULT_OUTPUT_DIR})",
+        help="Copy the production build to a separate directory (default: leave in dist/)",
     )
     parser.add_argument(
         "--skip-install",
@@ -350,14 +334,18 @@ def main():
     if args.verbose:
         logger.setLevel(logging.DEBUG)
 
-    # Get absolute paths
-    # Note: Since the experimental directory has been removed, we use the same directory
-    # for both source and destination
-    app_dir = os.path.abspath(DEFAULT_OUTPUT_DIR)
-    output_dir = os.path.abspath(args.output_dir)
+    try:
+        app_dir, output_dir = _build_paths(args.source_dir, args.output_dir)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.error(f"Invalid build paths: {exc}")
+        return 1
+    if not (app_dir / "package.json").is_file():
+        logger.error(
+            f"Missing package.json in {app_dir}. Set --source-dir to the React checkout."
+        )
+        return 1
 
-    logger.info(f"React app directory (same as output): {app_dir}")
-    logger.info(f"Output directory: {output_dir}")
+    logger.info(f"React app directory: {app_dir}")
     logger.info(f"Build mode: {args.mode}")
 
     # Use command-line specified paths if provided
@@ -390,11 +378,6 @@ def main():
             )
             return 1
 
-    # Check if the React app directory exists
-    if not os.path.exists(app_dir):
-        logger.error(f"React app directory not found: {app_dir}")
-        return 1
-
     # Install dependencies if not skipped
     if not args.skip_install:
         if not install_dependencies(app_dir, npm_path, args.verbose):
@@ -411,11 +394,15 @@ def main():
     if not build_app(app_dir, args.mode, npm_path, args.verbose):
         return 1
 
-    if not copy_build_output(app_dir, output_dir):
+    dist = app_dir / "dist"
+    if dist.is_symlink() or not (dist / "index.html").is_file():
+        logger.error(f"Expected a build in {dist} with an index.html file.")
+        return 1
+    if output_dir is not None and not copy_build_output(app_dir, output_dir):
         return 1
 
     logger.info(f"Summary Chapter React app built successfully in {args.mode} mode.")
-    logger.info(f"The app is available at: {output_dir}")
+    logger.info(f"The app is available at: {output_dir or dist}")
 
     return 0
 

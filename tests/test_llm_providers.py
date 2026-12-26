@@ -131,7 +131,8 @@ async def test_openai_structured_chapter_uses_luna_low_reasoning(
     )
     service = OpenAIService.__new__(OpenAIService)
     service.model = ModelConfig.OPENAI_MODEL
-    service.client = SimpleNamespace(responses=SimpleNamespace(parse=parse))
+    service.client = MagicMock()
+    service.client.with_options.return_value.responses.parse = parse
     state = SimpleNamespace(
         planned_chapter_types=[ChapterType.STORY],
         current_chapter_number=1,
@@ -145,6 +146,7 @@ async def test_openai_structured_chapter_uses_luna_low_reasoning(
         )
 
     assert chapter.choices == ("Cross it", "Follow the river", "Ask the wind")
+    service.client.with_options.assert_called_once_with(max_retries=0)
     request = parse.await_args.kwargs
     assert request["model"] == "gpt-5.6-luna"
     assert request["reasoning"] == {"effort": "low"}

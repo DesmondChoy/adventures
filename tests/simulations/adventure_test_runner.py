@@ -3,37 +3,48 @@ Adventure Test Runner
 
 Automated testing script that simulates complete adventure playthroughs
 by connecting to the existing WebSocket endpoint and making random choices.
-Leverages existing architecture to generate comprehensive logs for analysis.
+Writes a log for the simulation analyzer.
 
 Usage:
     python tests/simulations/adventure_test_runner.py [--runs N] [--category CATEGORY] [--topic TOPIC]
 """
 
+import argparse
 import asyncio
-import websockets
 import json
-import random
 import logging
+import random
 import sys
 import time
-import uuid
-import argparse
 import urllib.parse
+import uuid
 from datetime import datetime
-from typing import Optional, Dict, Any, List
 from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import websockets
 
 # Add project root to path
 project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
 
 # Import existing components
-from app.data.story_loader import StoryLoader
 from app.data.lesson_loader import LessonLoader
+from app.data.story_loader import StoryLoader
+from tests.simulations.protocol import STORY_LENGTH, events, read_chapter, read_summary
 
 # Constants
 DEFAULT_RUNS = 1
 DEFAULT_PORT = 8000
+
+
+def run_succeeded(result: dict[str, Any]) -> bool:
+    return (
+        result["status"] == "story_complete"
+        and result["summary_generated"]
+        and not result["errors"]
+    )
+
 
 class AdventureTestRunner:
     """Automated adventure testing using existing WebSocket architecture."""
@@ -128,55 +139,32 @@ class AdventureTestRunner:
         }
         
         try:
-            # Use asyncio.wait_for for timeout handling
-            async def run_adventure():
-                async with websockets.connect(uri, ping_timeout=None, close_timeout=10) as websocket:
-                    self.logger.info(f"WebSocket connected for adventure {adventure_id}")
-                    
-                    # Wait for initial status
-                    await self.wait_for_adventure_status(websocket, adventure_stats)
-                    
-                    # Send start choice
-                    await self.send_start_choice(websocket, adventure_stats)
-                    
-                    # Process chapters until completion
-                    await self.process_adventure_chapters(websocket, adventure_stats)
-                    
-                    # Generate summary if story completed
-                    if adventure_stats["status"] == "story_complete":
-                        await self.generate_summary(websocket, adventure_stats)
-            
-            # Run adventure without overall timeout
-            await run_adventure()
-            
-            adventure_stats["end_time"] = time.time()
-            adventure_stats["duration"] = adventure_stats["end_time"] - adventure_stats["start_time"]
-            
+            async with websockets.connect(uri, ping_timeout=None, close_timeout=10) as websocket:
+                self.logger.info(f"WebSocket connected for adventure {adventure_id}")
+                await self.wait_for_adventure_status(websocket, adventure_stats)
+                await self.send_start_choice(websocket, adventure_stats)
+                final_state = await self.process_adventure_chapters(websocket, adventure_stats)
+                await self.generate_summary(websocket, adventure_stats, final_state)
+
+            adventure_stats["status"] = "story_complete"
             self.logger.info(f"Adventure {adventure_id} completed successfully")
-                
-        except Exception as e:
-            adventure_stats["errors"].append(str(e))
+        except Exception as error:
+            message = str(error) or type(error).__name__
+            adventure_stats["errors"].append(message)
+            self.logger.error(f"Adventure {adventure_id} failed: {message}")
+        finally:
             adventure_stats["end_time"] = time.time()
             adventure_stats["duration"] = adventure_stats["end_time"] - adventure_stats["start_time"]
-            self.logger.error(f"Adventure {adventure_id} failed: {e}")
-            
+
         return adventure_stats
-    
+
     async def wait_for_adventure_status(self, websocket, stats: Dict[str, Any]):
         """Wait for initial adventure status message."""
-        self.logger.debug("Waiting for adventure status...")
-        
-        while True:
-            message = await websocket.recv()
-            try:
-                data = json.loads(message)
-                if data.get("type") == "adventure_status":
-                    self.logger.info(f"Adventure status: {data.get('status')}")
-                    break
-            except json.JSONDecodeError:
-                # Text content, continue waiting
-                continue
-    
+        async for event in events(websocket, "adventure status", timeout=30):
+            if isinstance(event, dict) and event["type"] == "adventure_status":
+                self.logger.info(f"Adventure status: {event.get('status')}")
+                return
+
     async def send_start_choice(self, websocket, stats: Dict[str, Any]):
         """Send the initial start choice."""
         # Import here to avoid circular imports
@@ -184,7 +172,7 @@ class AdventureTestRunner:
         
         # Generate proper chapter types for 10-chapter story
         planned_types = ChapterManager.determine_chapter_types(
-            total_chapters=10, 
+            total_chapters=STORY_LENGTH,
             available_questions=3
         )
         # Convert ChapterType enums to strings for JSON serialization
@@ -193,7 +181,7 @@ class AdventureTestRunner:
         start_message = {
             "state": {
                 "current_chapter_id": "start",
-                "story_length": 10,
+                "story_length": STORY_LENGTH,
                 "chapters": [],
                 "planned_chapter_types": planned_types_str,
                 "metadata": {}
@@ -204,59 +192,24 @@ class AdventureTestRunner:
         await websocket.send(json.dumps(start_message))
         self.logger.info("Sent start choice")
     
-    async def process_adventure_chapters(self, websocket, stats: Dict[str, Any]):
-        """Process all adventure chapters, making random choices."""
-        current_state = None
-        chapter_count = 0
-        
-        while chapter_count < 15:  # Safety limit (10 chapters + summary + buffer)
-            try:
-                message = await asyncio.wait_for(websocket.recv(), timeout=300)
-                
-                # Try to parse as JSON
-                try:
-                    data = json.loads(message)
-                    message_type = data.get("type")
-                    
-                    if message_type == "chapter_update":
-                        current_state = data.get("state", {})
-                        chapter_count = current_state.get("current_chapter", {}).get("chapter_number", chapter_count)
-                        stats["chapters_completed"] = chapter_count
-                        self.logger.info(f"Chapter {chapter_count} started")
-                        
-                    elif message_type == "choices":
-                        # Make random choice with realistic human delay
-                        choices = data.get("choices", [])
-                        if choices and current_state is not None:
-                            # Simulate human reading/thinking time (5-15 seconds)
-                            think_time = random.uniform(5, 15)
-                            self.logger.debug(f"Simulating {think_time:.1f}s think time before choice")
-                            await asyncio.sleep(think_time)
-                            
-                            choice = random.choice(choices)
-                            await self.send_choice(websocket, current_state, choice, stats)
-                            
-                    elif message_type == "story_complete":
-                        current_state = data.get("state", {})
-                        stats["status"] = "story_complete"
-                        self.logger.info("Story completed, summary available")
-                        break
-                        
-                    elif message_type == "error":
-                        error_msg = data.get("message", "Unknown error")
-                        stats["errors"].append(error_msg)
-                        self.logger.error(f"Server error: {error_msg}")
-                        
-                except json.JSONDecodeError:
-                    # Text content (streaming), just log it
-                    self.logger.debug(f"Content chunk received ({len(message)} chars)")
-                    
-            except asyncio.TimeoutError:
-                self.logger.warning("Timeout waiting for message")
-                break
-                
-        stats["chapters_completed"] = chapter_count
-    
+    async def process_adventure_chapters(
+        self, websocket, stats: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Play each chapter and return the state for the summary request."""
+        for number in range(1, STORY_LENGTH + 1):
+            is_conclusion = number == STORY_LENGTH
+            _, choices, state = await read_chapter(
+                websocket, number, is_conclusion=is_conclusion
+            )
+            stats["chapters_completed"] = number
+            self.logger.info(f"Chapter {number} completed")
+            if is_conclusion:
+                return state
+
+            # Simulate reading time before the next choice.
+            await asyncio.sleep(random.uniform(5, 15))
+            await self.send_choice(websocket, state, random.choice(choices), stats)
+
     async def send_choice(self, websocket, state: Dict[str, Any], choice: Dict[str, Any], stats: Dict[str, Any]):
         """Send a choice selection to the server."""
         choice_message = {
@@ -271,39 +224,16 @@ class AdventureTestRunner:
         stats["choices_made"] += 1
         self.logger.info(f"Made choice: {choice['text'][:50]}...")
     
-    async def generate_summary(self, websocket, stats: Dict[str, Any]):
-        """Generate adventure summary."""
-        # Send reveal summary choice
-        summary_message = {
-            "state": {},  # Will be populated with current state
-            "choice": "reveal_summary"
-        }
-        
-        await websocket.send(json.dumps(summary_message))
+    async def generate_summary(
+        self, websocket, stats: dict[str, Any], state: dict[str, Any]
+    ):
+        """Request the summary and confirm both persistence and content."""
+        await websocket.send(json.dumps({"state": state, "choice": "reveal_summary"}))
         self.logger.info("Requested adventure summary")
-        
-        # Wait for summary completion
-        summary_timeout = 90  # Summary generation can take time
-        start_time = time.time()
-        
-        while time.time() - start_time < summary_timeout:
-            try:
-                message = await asyncio.wait_for(websocket.recv(), timeout=30)
-                
-                try:
-                    data = json.loads(message)
-                    if data.get("type") == "summary_complete":
-                        stats["summary_generated"] = True
-                        self.logger.info("Summary generation completed")
-                        break
-                except json.JSONDecodeError:
-                    # Summary content
-                    continue
-                    
-            except asyncio.TimeoutError:
-                self.logger.warning("Timeout during summary generation")
-                break
-    
+        await read_summary(websocket)
+        stats["summary_generated"] = True
+        self.logger.info("Summary generation completed")
+
     async def run_test_suite(self, num_runs: int, category: Optional[str] = None, topic: Optional[str] = None):
         """Run multiple adventure tests."""
         self.logger.info(f"Starting test suite: {num_runs} runs")
@@ -319,11 +249,11 @@ class AdventureTestRunner:
             result = await self.run_single_adventure(test_category, test_topic)
             results.append(result)
             
-            if result["status"] == "story_complete":
+            if run_succeeded(result):
                 successful_runs += 1
             
-            # Brief pause between tests
-            await asyncio.sleep(2)
+            if i + 1 < num_runs:
+                await asyncio.sleep(2)
         
         # Generate summary report
         self.generate_test_report(results, successful_runs, num_runs)
@@ -363,7 +293,7 @@ class AdventureTestRunner:
         
         self.logger.info("=" * 60)
 
-async def main():
+async def main() -> int:
     """Main entry point for adventure testing."""
     parser = argparse.ArgumentParser(description="Run automated adventure tests")
     parser.add_argument("--runs", type=int, default=DEFAULT_RUNS, help="Number of test runs")
@@ -374,16 +304,20 @@ async def main():
     
     args = parser.parse_args()
     
-    # Create test runner
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+
     runner = AdventureTestRunner(base_url=args.host, port=args.port)
-    
-    # Run tests
     try:
-        await runner.run_test_suite(args.runs, args.category, args.topic)
+        results = await runner.run_test_suite(args.runs, args.category, args.topic)
+        return 0 if len(results) == args.runs and all(map(run_succeeded, results)) else 1
     except KeyboardInterrupt:
         runner.logger.info("Test suite interrupted by user")
-    except Exception as e:
-        runner.logger.error(f"Test suite failed: {e}")
+        return 130
+    except Exception as error:
+        runner.logger.error(f"Test suite failed: {error}")
+        return 1
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

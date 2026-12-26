@@ -89,6 +89,9 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
 
+      - name: Replay migrations in PostgreSQL
+        run: npm run test:migrations
+
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
 

@@ -1,18 +1,23 @@
 """Exercise mutation response projection through the real Supabase SDK."""
 
-from copy import deepcopy
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 from uuid import UUID
 
 import httpx
-from postgrest.exceptions import APIError
 import pytest
-from supabase import create_client
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from postgrest.exceptions import APIError
 from supabase.lib.client_options import SyncClientOptions
 
+from app.auth.dependencies import get_current_user_id
+from app.routers import summary_router
 from app.services.state_storage_service import StateStorageService
+from app.services.summary import SummaryService
 from app.services.websocket.persistence import store_state_with_retry
+from supabase import create_client
 
 ADVENTURE_ID = "00000000-0000-0000-0000-000000000010"
 USER_ID = UUID("00000000-0000-0000-0000-000000000001")
@@ -28,10 +33,44 @@ def storage_for(http_client):
     return service
 
 
+@pytest.mark.parametrize("insert_status", [201, 403])
+def test_http_import_never_abandons_an_active_adventure(insert_status):
+    requests = []
+    imported_id = "00000000-0000-0000-0000-000000000011"
+
+    def handle(request):
+        requests.append(request)
+        if request.method in ("GET", "PATCH"):
+            return httpx.Response(200, json=[{"id": ADVENTURE_ID}])
+        if insert_status == 403:
+            return httpx.Response(403, json={"code": "42501", "message": "denied"})
+        return httpx.Response(201, json=[{"id": imported_id}])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http_client:
+        service = SummaryService(storage_for(http_client))
+        app = FastAPI()
+        app.include_router(summary_router.router, prefix="/adventure")
+        app.dependency_overrides[get_current_user_id] = lambda: USER_ID
+        app.dependency_overrides[summary_router.get_summary_service] = lambda: service
+        with TestClient(app) as client:
+            response = client.post(
+                "/adventure/api/store-adventure-state",
+                json={"chapters": [{"chapter_type": "conclusion", "content": "End"}]},
+            )
+
+    assert [request.method for request in requests] == ["POST"]
+    assert json.loads(requests[0].content)["is_complete"] is True
+    if insert_status == 201:
+        assert response.json() == {"state_id": imported_id}
+    else:
+        assert response.status_code == 500
+
+
 @pytest.mark.parametrize("mode", ["update", "insert", "upsert"])
 @pytest.mark.parametrize("outcome", ["success", "empty", "denied", "transport"])
-async def test_projected_writes_preserve_payload_ownership_results_and_errors(mode, outcome):
-    state = {"chapters": [{"chapter_number": 10, "chapter_type": "conclusion", "content": "Saved text"}],
+@pytest.mark.parametrize("chapter_type", ["story", "conclusion"])
+async def test_projected_writes_preserve_payload_ownership_results_and_errors(mode, outcome, chapter_type):
+    state = {"chapters": [{"chapter_number": 10, "chapter_type": chapter_type, "content": "Saved text"}],
              "metadata": {"story_category": "forest", "lesson_topic": "History", "client_uuid": "guest-id"}}
     original = deepcopy(state)
     requests = []
@@ -78,13 +117,14 @@ async def test_projected_writes_preserve_payload_ownership_results_and_errors(mo
     assert state == original
     writes = [request for request in requests if request.method != "GET"]
     assert len(writes) == 1
-    assert len(requests) == (1 if mode == "update" else 2)
+    starts_game = mode != "update" and chapter_type == "story"
+    assert len(requests) == (2 if starts_game else 1)
     request = writes[0]
     assert request.method == ("PATCH" if mode == "update" else "POST")
     payload = json.loads(request.content)
     assert payload["state_data"] == original
     assert payload["completed_chapter_count"] == 1
-    assert payload["is_complete"] is True
+    assert payload["is_complete"] is (chapter_type == "conclusion")
     assert payload["user_id"] == str(USER_ID)
     assert payload["client_uuid"] == "guest-id"
     preferences = set(request.headers["Prefer"].split(","))

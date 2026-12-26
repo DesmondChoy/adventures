@@ -177,6 +177,7 @@ repo root on `PYTHONPATH`.
 | Start the FastAPI app | `python -m uvicorn app.main:app --reload` |
 | Run the full Python test suite | `python -m pytest` |
 | Run a focused test module | `python -m pytest tests/test_summary_service.py -q` |
+| Replay migrations in a temporary PostgreSQL database with PGlite | `npm run test:migrations` |
 | Run deployment guardrails locally | `bash tools/check_deployment_security.sh` |
 
 ### Browser regression
@@ -220,11 +221,14 @@ in Supabase.
 | --- | --- |
 | Analyze large files by line count | `python tools/code_complexity_analyzer.py -s code -n 20` |
 | Generate optimized image variants | `python tools/optimize_images.py app/static/images/stories` |
-| Rebuild a colocated summary app checkout | `python tools/build_summary_app.py --mode production --skip-install` |
+| Refresh the served assets from a separate React checkout | `python tools/build_summary_app.py --source-dir /path/to/summary-app --output-dir app/static/summary-chapter` |
 
 The repository already includes the served summary bundle in
 `app/static/summary-chapter/`, so most local development does not need to
-rebuild it.
+rebuild it. To build locally, omit `--output-dir` and look in the React
+checkout's `dist/` directory. When updating the served bundle, the tool
+keeps the existing HTML page and runtime scripts and updates the script
+and stylesheet references. Use `--skip-install` if dependencies are installed.
 
 ## HTTP and WebSocket Surface
 
@@ -246,8 +250,11 @@ rebuild it.
 | `GET /api/adventure/active_by_client_uuid/{client_uuid}` | Looks up an active guest-linked adventure for the authenticated user. |
 | `POST /api/adventure/{adventure_id}/abandon` | Abandons an incomplete adventure owned by the authenticated user. |
 | `GET /adventure/api/adventure-summary?state_id=<uuid>` | Returns summary data for a completed adventure. |
-| `POST /adventure/api/store-adventure-state` | Stores or updates an adventure state record for an authenticated user. |
+| `POST /adventure/api/store-adventure-state` | Imports a finished adventure for an authenticated user. Omit `adventure_id`. An existing owned ID returns HTTP 409. An import without a final conclusion or summary returns HTTP 422. |
 | `GET /adventure/api/get-adventure-state/{state_id}` | Fetches a stored adventure state by ID. |
+
+Both active adventure lookups return `story_category_id` for comparison
+and WebSocket connections, and `story_category` for display.
 
 ### Feedback APIs
 
@@ -274,6 +281,9 @@ Supported query parameters:
 The server enforces ownership checks for resumed authenticated adventures,
 keeps the authoritative state for summary reveal, and applies an in-memory
 concurrent-connection limit per client IP.
+
+To continue an existing adventure, connect with `resume_adventure_id` and
+send choices over the WebSocket. The server saves the resulting progress.
 
 ## Repository Layout
 

@@ -27,7 +27,8 @@ DEFAULT_STORY_LENGTH = int(AdventureState.model_fields["story_length"].default)
 # Pydantic Models for API Response
 class AdventureResumeDetails(BaseModel):
     adventure_id: UUID_type
-    story_category: str
+    story_category_id: str
+    story_category: str  # Display name used by the resume and conflict dialogs.
     lesson_topic: str
     current_chapter: int
     total_chapters: int = DEFAULT_STORY_LENGTH
@@ -106,6 +107,7 @@ def _adventure_data_to_resume(adventure_data: dict) -> Optional[AdventureResumeD
     
     return AdventureResumeDetails(
         adventure_id=adventure_data["id"],
+        story_category_id=adventure_data["story_category"],
         story_category=story_display_name,
         lesson_topic=adventure_data["lesson_topic"],
         current_chapter=current_chapter_num,
