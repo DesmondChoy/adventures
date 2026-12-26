@@ -309,11 +309,6 @@ h1.text-4xl {
     background: var(--color-bg-overlay);
 }
 
-.loader-triangle {
-    border-bottom: 60px solid var(--color-primary);
-    filter: drop-shadow(0 0 8px rgba(79, 70, 229, 0.4));
-}
-
 /* Enhanced markdown content */
 .markdown-content p {
     position: relative;
