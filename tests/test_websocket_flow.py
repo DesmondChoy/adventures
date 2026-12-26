@@ -87,16 +87,14 @@ async def test_first_save_recovery_on_one_socket(
         generated.append((connection_data["adventure_id"], choice_data))
         if case == "generation":
             raise RuntimeError("generation failed after save")
-        chapter = ChapterContent(content="Opening", choices=_story_choices())
-        state.chapters.append(
-            ChapterData(
-                chapter_number=len(state.chapters) + 1,
-                chapter_type=ChapterType.STORY,
-                content=chapter.content,
-                chapter_content=chapter,
-            )
+        chapter = _chapter(
+            len(state.chapters) + 1,
+            ChapterType.STORY,
+            "Opening",
+            choices=_story_choices(),
         )
-        return chapter, None, False, True
+        state.chapters.append(chapter)
+        return chapter.chapter_content, None, False, True
 
     storage = SimpleNamespace(
         get_active_adventure_id=AsyncMock(return_value=None),
@@ -168,6 +166,29 @@ def _story_choices() -> list[StoryChoice]:
     return [
         StoryChoice(text=f"Path {index}", next_chapter=f"path_{index}")
         for index in range(1, 4)
+    ]
+
+
+def _chapter(
+    number: int,
+    chapter_type: ChapterType,
+    content: str,
+    *,
+    choices: list[StoryChoice],
+) -> ChapterData:
+    return ChapterData(
+        chapter_number=number,
+        chapter_type=chapter_type,
+        content=content,
+        chapter_content=ChapterContent(content=content, choices=choices),
+    )
+
+
+def _chapters_through_conclusion() -> list[ChapterData]:
+    return [
+        _chapter(1, ChapterType.STORY, "The journey begins.", choices=_story_choices()),
+        _chapter(2, ChapterType.REFLECT, "The journey continues.", choices=[]),
+        _chapter(3, ChapterType.CONCLUSION, "The adventure ends.", choices=[]),
     ]
 
 
@@ -342,38 +363,8 @@ async def test_specific_resume_handshake_restores_conclusion_controls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     resume_adventure_id = "adventure-id"
-    conclusion = ChapterData(
-        chapter_number=3,
-        content="The adventure ends.",
-        chapter_type=ChapterType.CONCLUSION,
-        chapter_content=ChapterContent(
-            content="The adventure ends.",
-            choices=[],
-        ),
-    )
-    state = _build_state(
-        [
-            ChapterData(
-                chapter_number=1,
-                content="The journey begins.",
-                chapter_type=ChapterType.STORY,
-                chapter_content=ChapterContent(
-                    content="The journey begins.",
-                    choices=_story_choices(),
-                ),
-            ),
-            ChapterData(
-                chapter_number=2,
-                content="The journey continues.",
-                chapter_type=ChapterType.REFLECT,
-                chapter_content=ChapterContent(
-                    content="The journey continues.",
-                    choices=[],
-                ),
-            ),
-            conclusion,
-        ]
-    )
+    state = _build_state(_chapters_through_conclusion())
+
     class FakeStateManager:
         async def reconstruct_state_from_storage(
             self,
@@ -564,45 +555,12 @@ async def test_process_choice_accepts_choice_key(
 async def test_reveal_summary_retries_existing_summary_save(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    chapters = [
-        ChapterData(
-            chapter_number=1,
-            content="The journey begins.",
-            chapter_type=ChapterType.STORY,
-            chapter_content=ChapterContent(
-                content="The journey begins.",
-                choices=_story_choices(),
-            ),
-        ),
-        ChapterData(
-            chapter_number=2,
-            content="The journey continues.",
-            chapter_type=ChapterType.REFLECT,
-            chapter_content=ChapterContent(
-                content="The journey continues.",
-                choices=[],
-            ),
-        ),
-        ChapterData(
-            chapter_number=3,
-            content="The adventure ends.",
-            chapter_type=ChapterType.CONCLUSION,
-            chapter_content=ChapterContent(
-                content="The adventure ends.",
-                choices=[],
-            ),
-        ),
-        ChapterData(
-            chapter_number=4,
-            content="A complete memory lane.",
-            chapter_type=ChapterType.SUMMARY,
-            chapter_content=ChapterContent(
-                content="A complete memory lane.",
-                choices=[],
-            ),
-        ),
-    ]
-    state = _build_state(chapters)
+    state = _build_state(
+        [
+            *_chapters_through_conclusion(),
+            _chapter(4, ChapterType.SUMMARY, "A complete memory lane.", choices=[]),
+        ]
+    )
     state_manager = AdventureStateManager()
     state_manager.state = state
     websocket = _DummyWebSocket()
@@ -637,14 +595,8 @@ async def test_reveal_summary_retries_existing_summary_save(
 
 @pytest.mark.asyncio
 async def test_direct_append_tracks_agency_references() -> None:
-    first_chapter = ChapterData(
-        chapter_number=1,
-        content="The journey begins.",
-        chapter_type=ChapterType.STORY,
-        chapter_content=ChapterContent(
-            content="The journey begins.",
-            choices=_story_choices(),
-        ),
+    first_chapter = _chapter(
+        1, ChapterType.STORY, "The journey begins.", choices=_story_choices()
     )
     state = _build_state([first_chapter])
     state.metadata["agency"] = {
@@ -680,24 +632,11 @@ async def test_direct_append_tracks_agency_references() -> None:
 async def test_already_streamed_chapter_runs_post_stream_flow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    first_chapter = ChapterData(
-        chapter_number=1,
-        content="Previous chapter content.",
-        chapter_type=ChapterType.STORY,
-        chapter_content=ChapterContent(
-            content="Previous chapter content.",
-            choices=_story_choices(),
-        ),
+    first_chapter = _chapter(
+        1, ChapterType.STORY, "Previous chapter content.", choices=_story_choices()
     )
-    current_content = ChapterContent(
-        content="Current chapter content.",
-        choices=[],
-    )
-    current_chapter = ChapterData(
-        chapter_number=2,
-        content=current_content.content,
-        chapter_type=ChapterType.REFLECT,
-        chapter_content=current_content,
+    current_chapter = _chapter(
+        2, ChapterType.REFLECT, "Current chapter content.", choices=[]
     )
     state = _build_state([first_chapter, current_chapter])
     websocket = _DummyWebSocket()
@@ -723,7 +662,7 @@ async def test_already_streamed_chapter_runs_post_stream_flow(
         story_category="forest",
         lesson_topic="maps",
         connection_data=connection_data,
-        generated_chapter_content_model=current_content,
+        generated_chapter_content_model=current_chapter.chapter_content,
         already_streamed=True,
     )
 
@@ -742,39 +681,21 @@ async def test_already_streamed_chapter_runs_post_stream_flow(
 async def test_story_complete_logs_conclusion_view(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    conclusion_content = ChapterContent(
-        content="The adventure reaches its conclusion.",
-        choices=[],
-    )
-    conclusion = ChapterData(
-        chapter_number=3,
-        content=conclusion_content.content,
-        chapter_type=ChapterType.CONCLUSION,
-        chapter_content=conclusion_content,
-    )
-    state = _build_state(
-        [
-            ChapterData(
-                chapter_number=1,
-                content="The adventure begins.",
-                chapter_type=ChapterType.STORY,
-                chapter_content=ChapterContent(
-                    content="The adventure begins.",
-                    choices=_story_choices(),
-                ),
-            ),
-            ChapterData(
-                chapter_number=2,
-                content="The hero reflects.",
-                chapter_type=ChapterType.REFLECT,
-                chapter_content=ChapterContent(
-                    content="The hero reflects.",
-                    choices=_story_choices(),
-                ),
-            ),
-            conclusion,
-        ]
-    )
+    chapters = [
+        _chapter(
+            1, ChapterType.STORY, "The adventure begins.", choices=_story_choices()
+        ),
+        _chapter(
+            2, ChapterType.REFLECT, "The hero reflects.", choices=_story_choices()
+        ),
+        _chapter(
+            3,
+            ChapterType.CONCLUSION,
+            "The adventure reaches its conclusion.",
+            choices=[],
+        ),
+    ]
+    state = _build_state(chapters)
     websocket = _DummyWebSocket()
     adventure_id = str(uuid4())
     record_chapter_viewed = AsyncMock()
@@ -820,14 +741,8 @@ async def test_story_complete_logs_conclusion_view(
 async def test_image_generation_uses_explicit_current_chapter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    previous_chapter = ChapterData(
-        chapter_number=1,
-        content="Previous chapter content.",
-        chapter_type=ChapterType.STORY,
-        chapter_content=ChapterContent(
-            content="Previous chapter content.",
-            choices=_story_choices(),
-        ),
+    previous_chapter = _chapter(
+        1, ChapterType.STORY, "Previous chapter content.", choices=_story_choices()
     )
     state = _build_state([previous_chapter])
     current_content = ChapterContent(
@@ -887,14 +802,8 @@ async def test_image_generation_uses_explicit_current_chapter(
 
 @pytest.mark.asyncio
 async def test_summary_storage_pads_titles_independently() -> None:
-    chapter = ChapterData(
-        chapter_number=1,
-        content="Chapter content.",
-        chapter_type=ChapterType.STORY,
-        chapter_content=ChapterContent(
-            content="Chapter content.",
-            choices=_story_choices(),
-        ),
+    chapter = _chapter(
+        1, ChapterType.STORY, "Chapter content.", choices=_story_choices()
     )
     state = _build_state([chapter])
     state.chapter_summaries = ["Existing summary"]
@@ -916,33 +825,9 @@ async def test_background_summary_failure_fills_correct_chapter_slot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chapters = [
-        ChapterData(
-            chapter_number=1,
-            content="Chapter one.",
-            chapter_type=ChapterType.STORY,
-            chapter_content=ChapterContent(
-                content="Chapter one.",
-                choices=_story_choices(),
-            ),
-        ),
-        ChapterData(
-            chapter_number=2,
-            content="Chapter two.",
-            chapter_type=ChapterType.REFLECT,
-            chapter_content=ChapterContent(
-                content="Chapter two.",
-                choices=[],
-            ),
-        ),
-        ChapterData(
-            chapter_number=3,
-            content="Chapter three.",
-            chapter_type=ChapterType.CONCLUSION,
-            chapter_content=ChapterContent(
-                content="Chapter three.",
-                choices=[],
-            ),
-        ),
+        _chapter(1, ChapterType.STORY, "Chapter one.", choices=_story_choices()),
+        _chapter(2, ChapterType.REFLECT, "Chapter two.", choices=[]),
+        _chapter(3, ChapterType.CONCLUSION, "Chapter three.", choices=[]),
     ]
     state = _build_state(chapters)
 
@@ -973,15 +858,7 @@ async def test_background_summary_failure_fills_correct_chapter_slot(
 async def test_background_summary_failure_preserves_existing_summary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    chapter = ChapterData(
-        chapter_number=1,
-        content="Chapter one.",
-        chapter_type=ChapterType.STORY,
-        chapter_content=ChapterContent(
-            content="Chapter one.",
-            choices=_story_choices(),
-        ),
-    )
+    chapter = _chapter(1, ChapterType.STORY, "Chapter one.", choices=_story_choices())
     state = _build_state([chapter])
     state.chapter_summaries = ["Existing summary"]
     state.summary_chapter_titles = ["Existing title"]
@@ -1011,38 +888,8 @@ async def test_background_summary_failure_preserves_existing_summary(
 async def test_conclusion_summary_update_keeps_authenticated_owner_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    conclusion = ChapterData(
-        chapter_number=3,
-        content="The adventure ends.",
-        chapter_type=ChapterType.CONCLUSION,
-        chapter_content=ChapterContent(
-            content="The adventure ends.",
-            choices=[],
-        ),
-    )
-    state = _build_state(
-        [
-            ChapterData(
-                chapter_number=1,
-                content="The journey begins.",
-                chapter_type=ChapterType.STORY,
-                chapter_content=ChapterContent(
-                    content="The journey begins.",
-                    choices=_story_choices(),
-                ),
-            ),
-            ChapterData(
-                chapter_number=2,
-                content="The journey continues.",
-                chapter_type=ChapterType.REFLECT,
-                chapter_content=ChapterContent(
-                    content="The journey continues.",
-                    choices=[],
-                ),
-            ),
-            conclusion,
-        ]
-    )
+    state = _build_state(_chapters_through_conclusion())
+    conclusion = state.chapters[-1]
     state.metadata["adventure_id"] = "adventure-id"
     websocket = _DummyWebSocket()
     user_id = uuid4()
@@ -1124,24 +971,8 @@ async def test_character_visual_updates_are_serialized_and_sanitized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chapters = [
-        ChapterData(
-            chapter_number=1,
-            content="Mira meets Rowan.",
-            chapter_type=ChapterType.STORY,
-            chapter_content=ChapterContent(
-                content="Mira meets Rowan.",
-                choices=_story_choices(),
-            ),
-        ),
-        ChapterData(
-            chapter_number=2,
-            content="Inez joins them.",
-            chapter_type=ChapterType.REFLECT,
-            chapter_content=ChapterContent(
-                content="Inez joins them.",
-                choices=[],
-            ),
-        ),
+        _chapter(1, ChapterType.STORY, "Mira meets Rowan.", choices=_story_choices()),
+        _chapter(2, ChapterType.REFLECT, "Inez joins them.", choices=[]),
     ]
     state = _build_state(chapters)
     state.metadata["adventure_id"] = "adventure-id"
