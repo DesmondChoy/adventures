@@ -182,6 +182,7 @@ repo root on `PYTHONPATH`.
 | Run the full Python test suite | `python -m pytest` |
 | Run a focused test module | `python -m pytest tests/test_summary_service.py -q` |
 | Replay migrations in a temporary PostgreSQL database with PGlite | `npm run test:migrations` |
+| Check adventure progress, retries and summary reveal with TLC | `bash tools/run_formal_verification.sh` |
 | Run deployment guardrails locally | `bash tools/check_deployment_security.sh` |
 
 ### Browser regression
@@ -360,6 +361,14 @@ reader offers **Return home** to check saved progress.
 Generation errors also direct the player home. A saved start with no chapters
 can resume at Chapter 1. Later save failures keep the current choices available.
 At the ending, another Memory Lane click retries only the summary save.
+
+The [lifecycle model](formal/AdventureLifecycle.tla) checks three chapters,
+one previous save, three attempts per message, retries on one socket and one
+background recap task. TLC checks whether a retry and successful recovery are
+possible. The player may leave or the service may stay unavailable. The
+verification script checks the clean model and prints the counterexample for
+each of the [bug replays](formal/replays). Playwright exercises the reader
+controls and WebSocket messages. PGlite exercises the database transaction.
 
 ## Repository Layout
 

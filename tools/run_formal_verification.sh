@@ -61,6 +61,13 @@ declare -a REPLAYS=(
   "BugBf68786UnlockedSummaryFallback.cfg:ValidSummaryNeverClobbered"
   "Bug88e1ab5DuplicateInitialRow.cfg:SingleRecordPerAdventure"
   "BugInitialSaveRetainedState.cfg:NoUnsavedChapterProgress"
+  "BugStaleChoice.cfg:OnlyCurrentChoiceAdvances"
+  "BugEarlyRetirement.cfg:PreviousSavePreserved"
+  "BugStaleCheckpoint.cfg:PreviousSavePreserved"
+  "BugLookupAsEmpty.cfg:LookupFailureStopsStart"
+  "BugForgetCreationId.cfg:SingleRecordPerAdventure"
+  "BugMissingRetry.cfg:InitialSaveRetryAvailable"
+  "BugDuplicateStart.cfg:OnlyCurrentChoiceAdvances"
 )
 
 echo "2) Verifying each historical/live bug replay violates its expected invariant..."
@@ -82,6 +89,12 @@ for entry in "${REPLAYS[@]}"; do
     exit 1
   fi
   echo "   OK: $cfg_name violated $expected_inv as expected"
+  # Keep the shortest counterexample readable in CI without dumping every
+  # variable. In particular, distinguish a retry in one call from a new start.
+  awk '/^State [0-9]+: </ {
+    action = substr($3, 2)
+    if (action != "Initial") printf "%s%s", (n++ ? " -> " : "       "), action
+  } END { print "" }' <<<"$output"
 done
 
 echo "All TLA+ formal verification checks passed."
