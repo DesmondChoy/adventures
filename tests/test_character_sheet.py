@@ -58,6 +58,28 @@ def test_get_character_sheet_returns_none_when_corrupt() -> None:
     assert get_character_sheet(state) is None
 
 
+@pytest.mark.parametrize("locked_chapter", [[1], {"chapter": 1}, float("inf")])
+def test_invalid_locked_chapter_ignores_otherwise_valid_sheet(locked_chapter):
+    raw = {"jpeg_b64": _tiny_jpeg_b64(), "locked_chapter": locked_chapter}
+    assert get_character_sheet(SimpleNamespace(metadata={"character_sheet": raw})) is None
+
+
+@pytest.mark.parametrize(
+    "data", [b"bad image", base64.b64decode(_tiny_jpeg_b64())[:-20]],
+    ids=["arbitrary", "truncated"],
+)
+@pytest.mark.asyncio
+async def test_unusable_jpeg_is_neither_reused_nor_saved(data):
+    encoded = base64.b64encode(data).decode("ascii")
+    state = SimpleNamespace(metadata={"character_sheet": {"jpeg_b64": encoded}})
+    assert get_character_sheet(state) is None
+
+    state.metadata.clear()
+    service = SimpleNamespace(generate_image_async=AsyncMock(return_value=encoded))
+    assert await ensure_character_sheet(state, image_service=service) is None
+    assert "character_sheet" not in state.metadata
+
+
 @pytest.mark.asyncio
 async def test_ensure_character_sheet_is_idempotent() -> None:
     jpeg_b64 = _tiny_jpeg_b64()
@@ -124,7 +146,8 @@ def test_build_prompts_include_match_reference_cue() -> None:
     assert "Crossing a glowing bridge" in chapter_prompt
 
 
-def test_generate_image_multimodal_contents_when_reference_present(
+@pytest.mark.asyncio
+async def test_generate_image_multimodal_contents_when_reference_present(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -150,7 +173,7 @@ def test_generate_image_multimodal_contents_when_reference_present(
     reference = ReferenceImage(jpeg_bytes=ref_bytes)
 
     with caplog.at_level("INFO", logger="story_app"):
-        result = service._generate_image(
+        result = await service.generate_image_async(
             "Match the character in the reference image. Scene: a bridge.",
             retries=0,
             context={"adventure_id": "adv-2", "chapter_number": 3},

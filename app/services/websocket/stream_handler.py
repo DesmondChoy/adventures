@@ -19,6 +19,7 @@ from .content_generator import clean_chapter_content
 from .image_generator import (
     cancel_pending_image_tasks,
     process_image_tasks,
+    send_json_locked,
     start_image_generation_tasks,
 )
 from app.services.telemetry_service import TelemetryService
@@ -35,17 +36,6 @@ async def _send_text_locked(
     else:
         await websocket.send_text(text)
 
-
-async def _send_json_locked(
-    websocket: WebSocket,
-    payload: Dict[str, Any],
-    send_lock: Optional[asyncio.Lock] = None,
-) -> None:
-    if send_lock is not None:
-        async with send_lock:
-            await websocket.send_json(payload)
-    else:
-        await websocket.send_json(payload)
 
 def get_display_chapter_number(state: AdventureState) -> int:
     """Get chapter number for UI display (completed chapters)"""
@@ -250,6 +240,18 @@ async def stream_chapter_content(
                 chapter_type = ChapterType(str(planned_type).lower())
 
     content_to_stream = clean_chapter_content(chapter_content.content)
+    # Send complete chapter data BEFORE streaming to update chapter number immediately
+    await send_chapter_data(
+        content_to_stream,
+        chapter_content,
+        chapter_type,
+        chapter_number,
+        question,
+        state,
+        websocket,
+        replay=is_resumption,
+    )
+
     if not is_resumption:
         try:
             image_tasks = await start_image_generation_tasks(
@@ -269,18 +271,6 @@ async def stream_chapter_content(
 
     ws_send_lock = asyncio.Lock()
     image_delivery_task: Optional[asyncio.Task] = None
-
-    # Send complete chapter data BEFORE streaming to update chapter number immediately
-    await send_chapter_data(
-        content_to_stream,
-        chapter_content,
-        chapter_type,
-        chapter_number,
-        question,
-        state,
-        websocket,
-        replay=is_resumption,
-    )
 
     # For ch>=2 hero illustrations, deliver chapter_image_update as soon as Gemini
     # completes (even mid-stream) instead of waiting behind word-by-word streaming.
@@ -306,7 +296,7 @@ async def stream_chapter_content(
         await execute_deferred_task_factories(state)
 
         # Also send choices separately for backward compatibility
-        await _send_json_locked(
+        await send_json_locked(
             websocket,
             {
                 "type": "choices",
@@ -319,12 +309,12 @@ async def stream_chapter_content(
         )
 
         # Hide loader after streaming content, but before waiting for image tasks
-        await _send_json_locked(
+        await send_json_locked(
             websocket,
             {"type": "hide_loader"},
             send_lock=ws_send_lock if image_delivery_task is not None else None,
         )
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         if image_delivery_task is not None and not image_delivery_task.done():
             image_delivery_task.cancel()
         if image_tasks:
@@ -554,7 +544,7 @@ async def stream_text_content(
             # A compact JSON object in prose could otherwise impersonate a control.
             text = word + " "
             if word.startswith("{") and word.endswith("}") and ":" in word:
-                await _send_json_locked(
+                await send_json_locked(
                     websocket, {"type": "story", "content": text}, send_lock
                 )
             else:
@@ -694,7 +684,7 @@ async def stream_chapter_with_live_generation(
         await execute_deferred_task_factories(state)
 
         # Replace the displayed content with the validated text (ensures exact match)
-        await _send_json_locked(
+        await send_json_locked(
             websocket,
             {
                 "type": "replace_content",
@@ -707,7 +697,7 @@ async def stream_chapter_with_live_generation(
         # Skip sending empty choices for CONCLUSION chapters - send_story_complete() will handle
         # showing the Memory Lane button instead
         if chapter_content.choices:
-            await _send_json_locked(
+            await send_json_locked(
                 websocket,
                 {
                     "type": "choices",
@@ -718,7 +708,7 @@ async def stream_chapter_with_live_generation(
                 },
                 send_lock=ws_send_lock if image_delivery_task is not None else None,
             )
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         if image_delivery_task is not None and not image_delivery_task.done():
             image_delivery_task.cancel()
         if chapter_type == ChapterType.CONCLUSION:

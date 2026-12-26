@@ -60,6 +60,31 @@ class _TelemetryRecorder:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("portrait", [True, False], ids=["portrait", "conclusion"])
+async def test_disconnect_cancels_images_awaiting_handoff(monkeypatch, portrait):
+    manager = AdventureStateManager()
+    state = manager.state = AdventureState(current_chapter_id="chapter_1")
+    task = asyncio.create_task(asyncio.Event().wait())
+    if portrait:
+        state._character_sheet_task = task
+    else:
+        state._pending_conclusion_image_tasks = [("chapter", task)]
+    storage = SimpleNamespace(get_active_adventure_id=AsyncMock(return_value=None))
+    monkeypatch.setattr(websocket_router, "AdventureStateManager", lambda: manager)
+    monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
+    monkeypatch.setattr(websocket_router, "TelemetryService", _TelemetryRecorder)
+    try:
+        await websocket_router.story_websocket(
+            _DummyWebSocket(), "forest", "maps", client_uuid="guest",
+            difficulty=None, token=None, resume_adventure_id=None,
+        )
+        assert task.cancelled()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case", ["lost_acks", "double_click", "stale_answer", "generation"]
 )

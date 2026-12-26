@@ -205,6 +205,7 @@ async def story_websocket(
             return
         _ws_connections_per_ip[client_ip] += 1
 
+    state_manager = None
     try:
         await websocket.accept()
         logger.info(
@@ -716,3 +717,14 @@ async def story_websocket(
             except asyncio.CancelledError:
                 pass
             logger.debug("Ping task cleaned up")
+
+        # A disconnect can precede image delivery while prose or a save is pending.
+        state = getattr(state_manager, "state", None)
+        if state is not None:
+            tasks = [task for _, task in state._pending_conclusion_image_tasks]
+            if state._character_sheet_task is not None:
+                tasks.append(state._character_sheet_task)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)

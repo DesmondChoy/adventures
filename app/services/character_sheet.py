@@ -10,7 +10,10 @@ import asyncio
 import base64
 import logging
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Any, Dict, Literal, Optional, TypedDict
+
+from PIL import Image
 
 logger = logging.getLogger("story_app")
 
@@ -64,14 +67,18 @@ class CharacterSheet:
             raise ValueError("character_sheet missing jpeg_b64")
         try:
             jpeg_bytes = base64.b64decode(jpeg_b64, validate=True)
+            with Image.open(BytesIO(jpeg_bytes), formats=["JPEG"]) as image:
+                image.load()
         except Exception as exc:
-            raise ValueError("character_sheet jpeg_b64 is not valid base64") from exc
-        if not jpeg_bytes:
-            raise ValueError("character_sheet jpeg_b64 decoded empty")
+            raise ValueError("character_sheet requires a decodable base64 JPEG") from exc
         mime = raw.get("mime") or CHARACTER_SHEET_MIME
         if mime != CHARACTER_SHEET_MIME:
             raise ValueError(f"unsupported character_sheet mime: {mime}")
-        locked_chapter = int(raw.get("locked_chapter") or 1)
+        locked_chapter = raw.get("locked_chapter", 1)
+        if isinstance(locked_chapter, str):
+            locked_chapter = int(locked_chapter)
+        if type(locked_chapter) is not int or locked_chapter < 1:
+            raise ValueError("character_sheet requires a positive locked_chapter")
         agency_name = str(raw.get("agency_name") or "").strip() or "Unknown Agency"
         visual_summary = str(raw.get("visual_summary") or "").strip()
         return cls(
@@ -152,13 +159,13 @@ async def ensure_character_sheet(
     image_service: Any = None,
 ) -> Optional[CharacterSheet]:
     """Lock sheet once after ch1 agency pick. Idempotent; fails soft to None."""
-    existing = get_character_sheet(state)
-    if existing is not None:
-        return existing
-
     agency = {}
     metadata = getattr(state, "metadata", None)
     if isinstance(metadata, dict):
+        if metadata.get("character_sheet"):
+            existing = await asyncio.to_thread(get_character_sheet, state)
+            if existing is not None:
+                return existing
         agency = metadata.get("agency") or {}
     if not isinstance(agency, dict):
         agency = {}
@@ -204,7 +211,6 @@ async def ensure_character_sheet(
         ),
         "chapter_number": 1,
         "chapter_type": "story",
-        "character_sheet": True,
     }
 
     try:
@@ -221,14 +227,15 @@ async def ensure_character_sheet(
         return None
 
     try:
-        sheet = CharacterSheet(
-            jpeg_bytes=base64.b64decode(jpeg_b64),
-            mime=CHARACTER_SHEET_MIME,
-            locked_chapter=1,
-            agency_name=agency_name,
-            visual_summary=visual_summary,
+        sheet = await asyncio.to_thread(
+            CharacterSheet.from_metadata_dict,
+            {
+                "jpeg_b64": jpeg_b64,
+                "agency_name": agency_name,
+                "visual_summary": visual_summary,
+            },
         )
-    except Exception as exc:
+    except ValueError as exc:
         logger.error("character_sheet decode failed: %s", exc)
         return None
 
@@ -282,10 +289,6 @@ async def await_character_sheet(
     image_service: Any = None,
 ) -> Optional[CharacterSheet]:
     """Return locked character sheet, awaiting any in-flight background task first."""
-    existing = get_character_sheet(state)
-    if existing is not None:
-        return existing
-
     pending_task = getattr(state, "_character_sheet_task", None)
     if pending_task is not None:
         try:
@@ -298,6 +301,6 @@ async def await_character_sheet(
                 state._character_sheet_task = None
         if sheet is not None:
             return sheet
-        return get_character_sheet(state)
+        return await asyncio.to_thread(get_character_sheet, state)
 
     return await ensure_character_sheet(state, image_service=image_service)

@@ -1,16 +1,14 @@
+import asyncio
+import base64
+import logging
+import os
+from io import BytesIO
+from typing import TYPE_CHECKING, Any, Optional
+from uuid import uuid4
+
 from google import genai
 from google.genai import types
 from PIL import Image
-from io import BytesIO
-import base64
-import os
-import asyncio
-import logging
-import re
-import time
-from functools import partial
-from typing import Any, Dict, Optional, TYPE_CHECKING
-from uuid import uuid4
 
 if TYPE_CHECKING:
     from app.services.character_sheet import ReferenceImage
@@ -19,8 +17,8 @@ logger = logging.getLogger("story_app")
 
 
 def _image_log_context(
-    context: Optional[Dict[str, Any]],
-) -> Dict[str, Any]:
+    context: dict[str, Any] | None,
+) -> dict[str, Any]:
     if not context:
         return {}
     return {
@@ -35,6 +33,10 @@ def _image_log_context(
     }
 
 
+class _MissingImage(Exception):
+    """The provider responded without an image. The next attempt may succeed."""
+
+
 class ImageGenerationService:
     """Service for generating images from text prompts using Gemini."""
 
@@ -45,20 +47,17 @@ class ImageGenerationService:
         api_key = os.getenv("GOOGLE_API_KEY")
 
         if not api_key:
-            logger.warning(
-                "GOOGLE_API_KEY is not set in environment variables!"
-            )
+            logger.warning("GOOGLE_API_KEY is not set in environment variables!")
 
-        # Create a client with the API key
         self.client = genai.Client(api_key=api_key)
 
     async def generate_image_async(
         self,
         prompt: str,
         retries: int = 5,
-        context: Optional[Dict[str, Any]] = None,
+        context: dict[str, Any] | None = None,
         reference_image: Optional["ReferenceImage"] = None,
-    ):
+    ) -> str | None:
         """Generate image asynchronously and return as base64 string.
 
         Args:
@@ -68,254 +67,119 @@ class ImageGenerationService:
             reference_image: Optional character-sheet JPEG for multimodal conditioning
 
         Returns:
-            Base64 encoded string of the generated image, or None if generation fails
+            Base64 encoded JPEG, or None if generation fails
         """
-        try:
-            # Run in a thread pool to avoid blocking
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
-                None,
-                partial(
-                    self._generate_image,
-                    prompt,
-                    retries,
-                    context,
-                    reference_image,
-                ),
-            )
-        except Exception as e:
-            logger.error(f"Image generation failed: {str(e)}")
-            return None
+        for attempt in range(retries + 1):
+            if attempt:
+                delay = 2**attempt
+                logger.info("Retrying in %s seconds...", delay)
+                await asyncio.sleep(delay)
+
+            log_context = {
+                "llm_provider": "gemini",
+                "llm_model": self.model_name,
+                "llm_use_case": "image_generation",
+                "llm_call_id": str(uuid4()),
+                "llm_attempt": attempt + 1,
+                **_image_log_context(context),
+            }
+            # Keep retries on the event loop so cancellation stops future requests.
+            try:
+                return await asyncio.to_thread(
+                    self._generate_image, prompt, reference_image, log_context
+                )
+            except _MissingImage:
+                logger.warning(
+                    "Gemini image request returned no image", extra=log_context
+                )
+            except Exception as error:
+                logger.exception(
+                    "Gemini image request failed",
+                    extra={**log_context, "error_type": type(error).__name__},
+                )
+
+        logger.error("All %s image generation attempts failed for prompt", retries + 1)
+        return None
 
     def _generate_image(
         self,
         prompt: str,
-        retries: int = 5,
-        context: Optional[Dict[str, Any]] = None,
-        reference_image: Optional["ReferenceImage"] = None,
-    ):
-        """Internal method to call Gemini API.
+        reference_image: Optional["ReferenceImage"],
+        log_context: dict[str, Any],
+    ) -> str | None:
+        """Run one blocking Gemini request and image conversion in a worker thread."""
+        has_reference = reference_image is not None and bool(reference_image.jpeg_bytes)
+        if has_reference:
+            contents = [
+                prompt,
+                types.Part.from_bytes(
+                    data=reference_image.jpeg_bytes,
+                    mime_type=reference_image.mime,
+                ),
+            ]
+        else:
+            contents = prompt
 
-        Args:
-            prompt: Text description of the image to generate
-            retries: Number of retry attempts if generation fails
-            context: Optional logging context
-            reference_image: Optional character-sheet JPEG for multimodal conditioning
-
-        Returns:
-            Base64 encoded string of the generated image, or None if generation fails
-        """
-        # Validate API key is present
-        if not hasattr(self, "client") or not self.client:
-            logger.error("Image generation failed: No valid client available")
-            return None
-
-        attempt = 0
-        last_error = None
-        log_context = _image_log_context(context)
-        has_reference = reference_image is not None and bool(
-            getattr(reference_image, "jpeg_bytes", None)
+        logger.info(
+            "Gemini image request",
+            extra={
+                **log_context,
+                "llm_prompt": prompt,
+                "llm_prompt_chars": len(prompt),
+                "image_gen_has_reference": has_reference,
+                "image_gen_reference_mime": reference_image.mime
+                if has_reference
+                else None,
+            },
         )
 
-        while attempt <= retries:
-            llm_call_id = str(uuid4())
-            try:
-                if has_reference:
-                    contents = [
-                        prompt,
-                        types.Part.from_bytes(
-                            data=reference_image.jpeg_bytes,
-                            mime_type=reference_image.mime,
-                        ),
-                    ]
-                else:
-                    contents = prompt
+        # Generate a square 1K image using Nano Banana 2.
+        response = self.client.models.generate_content(
+            model=self.model_name,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_modalities=["IMAGE"],
+                image_config=types.ImageConfig(
+                    aspect_ratio="1:1",
+                    image_size="1K",
+                ),
+            ),
+        )
 
-                logger.info(
-                    "Gemini image request",
-                    extra={
-                        "llm_provider": "gemini",
-                        "llm_model": self.model_name,
-                        "llm_use_case": "image_generation",
-                        "llm_call_id": llm_call_id,
-                        "llm_prompt": prompt,
-                        "llm_prompt_chars": len(prompt),
-                        "llm_attempt": attempt + 1,
-                        "image_gen_has_reference": has_reference,
-                        "image_gen_reference_mime": (
-                            reference_image.mime if has_reference else None
-                        ),
-                        **log_context,
-                    },
-                )
+        image_bytes = None
+        for candidate in response.candidates or []:
+            for part in getattr(candidate.content, "parts", None) or []:
+                if part.inline_data and part.inline_data.data:
+                    image_bytes = part.inline_data.data
+                    break
+            if image_bytes:
+                break
 
-                # Generate a square 1K image using Nano Banana 2.
-                response = self.client.models.generate_content(
-                    model=self.model_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["IMAGE"],
-                        image_config=types.ImageConfig(
-                            aspect_ratio="1:1",
-                            image_size="1K",
-                        ),
-                    ),
-                )
+        if not image_bytes:
+            raise _MissingImage
 
-                # Extract image data from response
-                image_bytes = None
-                for candidate in response.candidates or []:
-                    for part in getattr(candidate.content, "parts", None) or []:
-                        if part.inline_data and part.inline_data.data:
-                            image_bytes = part.inline_data.data
-                            break
-                    if image_bytes:
-                        break
-
-                if image_bytes:
-                    try:
-                        # Convert to base64
-                        # Log essential file size for debug
-                        logger.debug(
-                            f"Found image data with size: {len(image_bytes)} bytes"
-                        )
-                        image = Image.open(BytesIO(image_bytes))
-                        buffered = BytesIO()
-                        image.convert("RGB").save(buffered, format="JPEG")
-                        img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-                        logger.info(
-                            "Gemini image response",
-                            extra={
-                                "llm_provider": "gemini",
-                                "llm_model": self.model_name,
-                                "llm_use_case": "image_generation",
-                                "llm_call_id": llm_call_id,
-                                "llm_response_bytes": len(image_bytes),
-                                **log_context,
-                            },
-                        )
-                        return img_str
-                    except Exception as img_error:
-                        logger.error(f"Error processing image data: {str(img_error)}")
-                        # Try a different approach if the standard method fails
-                        try:
-                            # Direct base64 encoding
-                            img_str = base64.b64encode(image_bytes).decode("utf-8")
-                            logger.info(
-                                "Gemini image response",
-                                extra={
-                                    "llm_provider": "gemini",
-                                    "llm_model": self.model_name,
-                                    "llm_use_case": "image_generation",
-                                    "llm_call_id": llm_call_id,
-                                    "llm_response_bytes": len(image_bytes),
-                                    "image_encoding_fallback": True,
-                                    **log_context,
-                                },
-                            )
-                            return img_str
-                        except Exception as alt_error:
-                            logger.error(
-                                f"Alternative image processing also failed: {str(alt_error)}"
-                            )
-                            raise
-
-                logger.warning(
-                    "Gemini image request returned no image",
-                    extra={
-                        "llm_provider": "gemini",
-                        "llm_model": self.model_name,
-                        "llm_use_case": "image_generation",
-                        "llm_call_id": llm_call_id,
-                        "llm_attempt": attempt + 1,
-                        **log_context,
-                    },
-                )
-                # If we got a response but no images, increment attempt and try again
-                attempt += 1
-                last_error = ValueError(
-                    "API returned response but no images were generated"
-                )
-
-                if attempt <= retries:
-                    backoff_time = 2**attempt
-                    logger.info(f"Retrying in {backoff_time} seconds...")
-                    time.sleep(backoff_time)
-                continue
-
-            except Exception as error:
-                logger.exception(
-                    "Gemini image request failed",
-                    extra={
-                        "llm_provider": "gemini",
-                        "llm_model": self.model_name,
-                        "llm_use_case": "image_generation",
-                        "llm_call_id": llm_call_id,
-                        "llm_attempt": attempt + 1,
-                        "error_type": type(error).__name__,
-                        **log_context,
-                    },
-                )
-                last_error = error
-                attempt += 1
-
-                if attempt <= retries:
-                    # Wait before retry with exponential backoff
-                    backoff_time = 2**attempt
-                    logger.info(f"Retrying in {backoff_time} seconds...")
-                    time.sleep(backoff_time)
-
-        # If we reach here, all attempts failed
-        logger.error(f"All {retries + 1} image generation attempts failed for prompt")
-        if last_error:
-            logger.error(f"Last error: {type(last_error).__name__}: {str(last_error)}")
-
-        return None
-
-    def _lookup_visual_details(self, name):
-        """Helper method to look up visual details from categories."""
-        # If name is empty or too short, don't attempt lookup
-        if not name or len(name.strip()) < 3:
-            logger.debug("Name is empty or too short for visual details lookup")
-            return ""
-
+        buffered = BytesIO()
         try:
-            from app.services.llm.prompt_templates import categories
+            with Image.open(BytesIO(image_bytes)) as image:
+                image.convert("RGB").save(buffered, format="JPEG")
+        except Exception:
+            logger.exception("Error processing image data", extra=log_context)
+            return None
 
-            # Look for the agency name in all categories
-            for category_options in categories.values():
-                for option in category_options:
-                    option_name = option.split("[")[0].strip().lower()
-                    # Use more strict matching to prevent false positives
-                    if name.lower() == option_name or (
-                        len(name) > 3
-                        and name.lower() in option_name
-                        and len(name) / len(option_name)
-                        > 0.5  # Name must be at least half the length of option
-                    ):
-                        # Extract visual details from the option
-                        option_visual_match = re.search(r"\[(.*?)\]", option)
-                        if option_visual_match:
-                            logger.debug(
-                                f"Found matching visual details for '{name}' in '{option_name}'"
-                            )
-                            return option_visual_match.group(1)
-
-            # If we get here, no match was found
-            logger.debug(f"No matching visual details found for '{name}'")
-        except Exception as e:
-            logger.error(f"Error looking up visual details: {e}")
-
-        return ""
+        logger.info(
+            "Gemini image response",
+            extra={**log_context, "llm_response_bytes": len(image_bytes)},
+        )
+        return base64.b64encode(buffered.getvalue()).decode("ascii")
 
     async def synthesize_image_prompt(
         self,
         image_scene_description: str,
         protagonist_description: str,
-        agency_details: Dict[str, str],
+        agency_details: dict[str, str],
         story_visual_sensory_detail: str,
-        character_visuals: Optional[Dict[str, str]] = None,
-        context: Optional[Dict[str, Any]] = None,
+        character_visuals: dict[str, str] | None = None,
+        context: dict[str, Any] | None = None,
     ) -> str:
         """Synthesize a coherent image prompt using LLM to combine multiple inputs.
 
@@ -331,52 +195,30 @@ class ImageGenerationService:
             character_visuals: Dictionary of character names and their visual descriptions
 
         Returns:
-            A synthesized prompt string ready for image generation
-
-        Raises:
-            Exception: If the LLM call fails or returns invalid content
+            A synthesized prompt, or a scene description if synthesis fails.
         """
         try:
-            # Import the template from prompt_templates
             from app.services.llm.prompt_templates import IMAGE_SYNTHESIS_PROMPT
 
-            # Log all image synthesis inputs at INFO level for consistent visibility across chapters
-            logger.info("\n=== IMAGE SYNTHESIS INPUTS ===")
             logger.debug(f"Scene Description: {image_scene_description}")
             logger.debug(f"Protagonist Description: {protagonist_description}")
             logger.debug(f"Story Visual Sensory Detail: {story_visual_sensory_detail}")
 
-            # Log agency details if available
             if agency_details:
-                logger.info("Agency Details:")
                 logger.debug(f"- Category: {agency_details.get('category', 'N/A')}")
                 logger.debug(f"- Name: {agency_details.get('name', 'N/A')}")
                 logger.debug(
                     f"- Visual Details: {agency_details.get('visual_details', 'N/A')}"
                 )
-            else:
-                logger.info("Agency Details: None")
+            logger.debug("Character visuals: %s", character_visuals)
 
-            # Log character visuals
-            logger.info("Character Visuals:")
-            if character_visuals and len(character_visuals) > 0:
-                for name, description in character_visuals.items():
-                    logger.debug(f"- {name}: {description}")
-            else:
-                logger.info("- None available")
-            logger.info("================================\n")
-
-            # Format character visuals context
-            character_visual_context = ""
-            if character_visuals and len(character_visuals) > 0:
-                # Format as a list for easier reading
+            if character_visuals:
                 character_visual_context = "Character Visual Descriptions:\n"
                 for name, description in character_visuals.items():
                     character_visual_context += f"- {name}: {description}\n"
             else:
                 character_visual_context = "No additional character visuals available"
 
-            # Format the template with the provided inputs
             meta_prompt = IMAGE_SYNTHESIS_PROMPT.format(
                 image_scene_description=image_scene_description,
                 protagonist_description=protagonist_description,
@@ -387,12 +229,10 @@ class ImageGenerationService:
                 character_visual_context=character_visual_context,
             )
 
-            # Use Flash Lite for image prompt synthesis
             from app.services.llm.factory import LLMServiceFactory
 
             llm = LLMServiceFactory.create_for_use_case("image_prompt_synthesis")
 
-            synthesized_prompt = ""
             chunks = []
             response_generator = llm.generate_with_prompt(
                 system_prompt="You are a helpful assistant that follows instructions precisely.",
@@ -406,30 +246,18 @@ class ImageGenerationService:
                 chunks.append(chunk)
             synthesized_prompt = "".join(chunks).strip()
 
-            # Ensure the prompt is not empty
-            if not synthesized_prompt or len(synthesized_prompt) < 10:
-                # Use a fallback approach
-                fallback_prompt = f"Colorful storybook illustration of this scene: {image_scene_description}. Protagonist: {protagonist_description}. Agency: {agency_details.get('visual_details', '')}. Atmosphere: {story_visual_sensory_detail}."
-                logger.info("\n=== USING FALLBACK IMAGE PROMPT ===")
-                logger.debug(fallback_prompt)
-                logger.info("===================================\n")
-                return fallback_prompt
+            if len(synthesized_prompt) >= 10:
+                logger.debug("Synthesized image prompt: %s", synthesized_prompt)
+                return synthesized_prompt
+            logger.warning("Image prompt too short, using fallback")
+        except Exception:
+            logger.exception("Error synthesizing image prompt")
 
-            # Log the synthesized prompt at INFO level
-            logger.info("\n=== SYNTHESIZED IMAGE PROMPT ===")
-            logger.debug(synthesized_prompt)
-            logger.info("===============================\n")
-
-            return synthesized_prompt
-
-        except Exception as e:
-            logger.error(f"Error synthesizing image prompt: {str(e)}")
-            # Return a fallback prompt
-            fallback_prompt = f"Colorful storybook illustration of this scene: {image_scene_description}. Protagonist: {protagonist_description}. Agency: {agency_details.get('visual_details', '')}. Atmosphere: {story_visual_sensory_detail}."
-
-            # Log this fallback prompt too
-            logger.info("\n=== USING ERROR FALLBACK IMAGE PROMPT ===")
-            logger.debug(fallback_prompt)
-            logger.info("========================================\n")
-
-            return fallback_prompt
+        fallback_prompt = (
+            f"Colorful storybook illustration of this scene: {image_scene_description}. "
+            f"Protagonist: {protagonist_description}. "
+            f"Agency: {agency_details.get('visual_details', '')}. "
+            f"Atmosphere: {story_visual_sensory_detail}."
+        )
+        logger.debug("Fallback image prompt: %s", fallback_prompt)
+        return fallback_prompt

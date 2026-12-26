@@ -425,3 +425,202 @@ async def test_conclusion_image_prestarts_during_streaming_and_reuses_in_send_st
         if kind == "json" and payload.get("type") == "chapter_image_update"
     )
     assert img_idx > story_complete_idx
+
+
+@pytest.mark.asyncio
+async def test_prose_streams_while_chapter_image_waits_for_portrait(monkeypatch):
+    opening = ChapterData(
+        chapter_number=1,
+        content="Opening.",
+        chapter_type=ChapterType.STORY,
+        chapter_content=ChapterContent(content="Opening.", choices=_story_choices()),
+    )
+    state = _make_state([opening])
+    websocket = _RecordingWebSocket()
+    release = asyncio.Event()
+    waiting = asyncio.Event()
+    portrait = _tiny_jpeg_b64()
+
+    async def generate_portrait(*args, **kwargs):
+        await release.wait()
+        return portrait
+
+    async def join_portrait(*args, **kwargs):
+        waiting.set()
+        return await await_character_sheet(*args, **kwargs)
+
+    model = AsyncMock()
+    model.generate_structured_chapter.return_value = GeneratedChapter(
+        content="Kai climbs the tower.",
+        choices=("A", "B", "C"),
+        image_scene="Kai on the brass tower.",
+    )
+    images = AsyncMock()
+    images.generate_image_async.return_value = "illustration"
+    monkeypatch.setattr(content_generator, "get_llm_service", lambda: model)
+    monkeypatch.setattr(image_generator, "get_image_service", lambda: images)
+    monkeypatch.setattr(image_generator, "await_character_sheet", join_portrait)
+    monkeypatch.setattr(stream_handler, "WORD_DELAY", 0)
+    monkeypatch.setattr(stream_handler, "PARAGRAPH_DELAY", 0)
+    start_character_sheet_task(
+        state, image_service=SimpleNamespace(generate_image_async=generate_portrait)
+    )
+    stream = asyncio.create_task(
+        stream_handler.stream_chapter_with_live_generation(
+            "clockwork_sky_city", "Astronomy", state, websocket, None
+        )
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        assert websocket.frames[0][1]["type"] == "chapter_update"
+        assert ("text", "Kai ") in websocket.frames
+        images.generate_image_async.assert_not_called()
+    finally:
+        release.set()
+        await stream
+
+    images.generate_image_async.assert_awaited_once()
+    reference = images.generate_image_async.await_args.kwargs["reference_image"]
+    assert reference.jpeg_bytes == base64.b64decode(portrait)
+    assert ("json", {
+        "type": "chapter_image_update", "chapter_number": 2, "image_data": "illustration"
+    }) in websocket.frames
+
+
+def test_agency_lookup_prefers_full_names_and_supports_aliases():
+    lookup = image_generator.build_agency_lookup()
+    match = image_generator.find_matching_agency_option
+    assert match("Become a wise Scholar", lookup).startswith("Scholar [")
+    assert match("Bring a wise companion", lookup).startswith("Wise Owl [")
+    assert match("Carry a teapot", lookup) is None
+
+
+@pytest.mark.asyncio
+async def test_missing_portrait_uses_scene_and_synthesis_with_chapter_context(monkeypatch):
+    state = _make_state([], ChapterType.REFLECT)
+    state.metadata["adventure_id"] = "test-id"
+    scene = AsyncMock(return_value="Brass tower")
+    images = AsyncMock()
+    images.generate_image_async.side_effect = [None, "illustration"]
+    images.synthesize_image_prompt.return_value = "Illustrate the tower"
+    monkeypatch.setattr(image_generator.chapter_manager, "generate_image_scene", scene)
+    monkeypatch.setattr(image_generator, "get_image_service", lambda: images)
+    tasks = await image_generator.start_image_generation_tasks(
+        2, ChapterType.REFLECT, ChapterContent(content="Tower.", choices=_story_choices()), state
+    )
+    assert await tasks[0][1] == "illustration"
+    context = {"adventure_id": "test-id", "chapter_number": 2, "chapter_type": "reflect"}
+    scene.assert_awaited_once_with("Tower.", state.character_visuals, context=context)
+    assert images.synthesize_image_prompt.await_args.args[0] == "Brass tower"
+    images.generate_image_async.assert_awaited_with(
+        "Illustrate the tower", context=context, reference_image=None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", ["timeout", "cancel", "disconnect"])
+async def test_interrupted_chapter_image_releases_pending_portrait(monkeypatch, interrupt):
+    state = _make_state([])
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    images = AsyncMock()
+
+    async def blocked(*args, **kwargs):
+        await release.wait()
+
+    images.generate_image_async.side_effect = blocked
+    monkeypatch.setattr(image_generator, "get_image_service", lambda: images)
+    monkeypatch.setattr(image_generator.chapter_manager, "generate_image_scene", blocked)
+    portrait = start_character_sheet_task(state, image_service=images)
+    content = ChapterContent(
+        content="Tower.",
+        choices=_story_choices(),
+        image_scene="Climbing the tower." if interrupt == "timeout" else None,
+    )
+    tasks = await image_generator.start_image_generation_tasks(2, ChapterType.STORY, content, state)
+    try:
+        if interrupt == "disconnect":
+            image_generator.cancel_pending_image_tasks(tasks)
+        else:
+            async def wait_for_image(pending, *, timeout, return_when):
+                assert 0 < timeout <= 30
+                waiting.set()
+                if interrupt == "cancel":
+                    await release.wait()
+                return set(), set(pending)
+
+            monkeypatch.setattr(asyncio, "wait", wait_for_image)
+            delivery = asyncio.create_task(
+                image_generator.process_image_tasks(tasks, 2, _RecordingWebSocket())
+            )
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            if interrupt == "cancel":
+                delivery.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await delivery
+            else:
+                await delivery
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(tasks[0][1]), timeout=2)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(portrait), timeout=2)
+        assert state._character_sheet_task is None
+    finally:
+        release.set()
+        await asyncio.gather(portrait, tasks[0][1], return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+async def test_scene_error_reuses_portrait_for_preview(monkeypatch, cached):
+    state = _make_state([])
+    images = AsyncMock()
+    images.generate_image_async.return_value = "illustration"
+
+    async def delayed_portrait(*args, **kwargs):
+        await asyncio.sleep(0)
+        return _tiny_jpeg_b64()
+
+    if cached:
+        state.metadata["character_sheet"] = {"jpeg_b64": _tiny_jpeg_b64()}
+    else:
+        start_character_sheet_task(
+            state, image_service=SimpleNamespace(generate_image_async=delayed_portrait)
+        )
+    monkeypatch.setattr(image_generator, "get_image_service", lambda: images)
+    monkeypatch.setattr(
+        image_generator.chapter_manager, "generate_image_scene", AsyncMock(side_effect=ValueError)
+    )
+    tasks = await image_generator.start_image_generation_tasks(
+        2, ChapterType.STORY, ChapterContent(content="Tower.", choices=_story_choices()), state
+    )
+    lock = asyncio.Lock()
+    sends = []
+
+    async def send_json(payload):
+        sends.append((lock.locked(), payload["image_data"]))
+
+    await image_generator.process_image_tasks(
+        tasks, 2, SimpleNamespace(send_json=send_json), send_lock=lock
+    )
+    assert sends == [(True, "illustration")]
+    images.synthesize_image_prompt.assert_not_called()
+    assert "Tower." in images.generate_image_async.await_args.args[0]
+    assert images.generate_image_async.await_args.kwargs["reference_image"] is not None
+
+
+@pytest.mark.asyncio
+async def test_agency_images_use_choice_text_if_lookup_fails(monkeypatch):
+    images = AsyncMock()
+    monkeypatch.setattr(image_generator, "get_image_service", lambda: images)
+    monkeypatch.setattr("app.services.llm.prompt_templates.categories", None)
+    content = ChapterContent(content="Opening.", choices=_story_choices())
+    state = _make_state([])
+    start = image_generator.start_image_generation_tasks
+    assert await start(0, ChapterType.STORY, content, state) == []
+    tasks = await start(1, ChapterType.STORY, content, state)
+    await asyncio.gather(*(task for _, task in tasks))
+    assert [i for i, _ in tasks] == [0, 1, 2]
+    for call in images.generate_image_async.await_args_list:
+        index = call.kwargs["context"]["choice_index"]
+        assert content.choices[index].text in call.args[0]
