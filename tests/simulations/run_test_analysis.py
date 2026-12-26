@@ -88,14 +88,8 @@ class ServerManager:
         ]
         
         try:
-            # Start server as subprocess
-            self.process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=Path.cwd()
-            )
+            # Inherit both streams so logs stay visible without filling unread pipes.
+            self.process = subprocess.Popen(cmd, cwd=Path.cwd())
             
             print(f"Server process started with PID: {self.process.pid}")
             
@@ -103,14 +97,12 @@ class ServerManager:
             if wait_for_server("localhost", self.port, timeout=30):
                 print("✅ Server is ready and accepting connections")
                 return True
-            else:
-                print("❌ Server failed to start within timeout")
-                self.stop_server()
-                return False
-                
+            print("❌ Server failed to start within timeout")
         except Exception as e:
             print(f"❌ Failed to start server: {e}")
-            return False
+
+        self.stop_server()
+        return False
     
     def stop_server(self):
         """Stop the uvicorn server."""

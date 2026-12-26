@@ -14,7 +14,8 @@ summary debugging without reimplementing application logic.
   source .venv/bin/activate
   ```
 
-- For scripts other than `run_test_analysis.py`, start the application first:
+- Start the application before running `adventure_test_runner.py` or
+  `generate_all_chapters.py` directly:
 
   ```bash
   python -m uvicorn app.main:app --reload
@@ -47,6 +48,9 @@ That command:
 - finds the newest `adventure_test_*.log`
 - runs `log_analyzer.py` against that log
 - writes an `analysis_report_*.txt` file under `logs/simulations/`
+
+When the wrapper starts Uvicorn, server messages go directly to the terminal.
+The wrapper prints the simulation and analyzer output after each command ends.
 
 Useful variants:
 
@@ -103,6 +107,17 @@ This script connects to `localhost:8000`, runs the full 10-chapter flow, sends
 `simulation_state_*.json` file under `logs/simulations/` once the summary
 arrives. Incomplete runs exit with a nonzero status and produce no state file.
 
+### Generate a test fixture offline
+
+```bash
+python tests/utils/generate_test_state.py --mock --output test_state.json
+```
+
+Omit `--mock` to try a live simulation first. If it returns no state or raises
+an exception, the utility saves a mock fixture instead. Check
+`metadata.simulation.state_source` to see how the fixture was generated.
+If the requested file cannot be written, the command exits with a nonzero status.
+
 ### Turn a saved state into summary data
 
 `generate_chapter_summaries.py` reads a simulation state JSON file. The React
@@ -145,6 +160,12 @@ python tests/simulations/generate_chapter_summaries.py \
 - Location: `logs/simulations/`
 - Pattern: `simulation_state_{timestamp}_{run_id}.json`
 - Created by: `generate_all_chapters.py`
+
+The summary generator and preview select the newest timestamp in the filename.
+They read current `YYYY-MM-DD_HH:MM` names as having zero seconds and also
+accept older `YYYY-MM-DD_HH-MM-SS` names. If timestamps match, the last
+filename in alphabetical order wins. To select a particular run, pass its
+path to the generator or use `--state-file` with the preview.
 
 ### Full-adventure generation logs
 

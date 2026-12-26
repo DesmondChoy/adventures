@@ -19,6 +19,7 @@ import os
 import re
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 # Add project root to path for imports
@@ -576,65 +577,39 @@ async def generate_react_summary_data(
     return react_data
 
 
-def find_latest_simulation_state():
-    """Find the latest timestamp simulation state JSON file.
-
-    Returns:
-        str: Path to the latest simulation state file, or None if no state files found.
-    """
-    # Path to simulation logs directory
-    logs_dir = "logs/simulations"
-
-    # Check if the directory exists
-    if not os.path.exists(logs_dir):
+def find_latest_simulation_state() -> str | None:
+    """Find the newest current or historical save by timestamp, then filename."""
+    logs_dir = Path("logs/simulations")
+    if not logs_dir.is_dir():
         logger.warning(f"Simulation logs directory not found: {logs_dir}")
         return None
 
-    # Pattern for simulation state files
-    import glob
-
-    pattern = os.path.join(logs_dir, "simulation_state_*.json")
-
-    # Find all simulation state files
-    state_files = glob.glob(pattern)
-
-    if not state_files:
-        logger.warning(f"No simulation state files found in {logs_dir}")
-        return None
-
-    # Extract timestamp from filename and sort by timestamp
-    timestamp_pattern = re.compile(
-        r"simulation_state_(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})_"
+    pattern = re.compile(
+        r"simulation_state_(\d{4}-\d{2}-\d{2}_\d{2}(?::\d{2}|-\d{2}-\d{2}))_.+\.json"
     )
+    candidates = []
+    for path in logs_dir.glob("simulation_state_*.json"):
+        match = pattern.fullmatch(path.name)
+        if not match or not path.is_file():
+            continue
 
-    # Create a list of (file_path, timestamp) tuples
-    timestamped_files = []
-    for file_path in state_files:
-        filename = os.path.basename(file_path)
-        match = timestamp_pattern.search(filename)
-        if match:
-            timestamp_str = match.group(1)
-            try:
-                # Parse timestamp string to datetime object
-                timestamp = datetime.strptime(timestamp_str, "%Y-%m-%d_%H-%M-%S")
-                timestamped_files.append((file_path, timestamp))
-            except ValueError:
-                logger.warning(f"Failed to parse timestamp from filename: {filename}")
+        stamp = match.group(1)
+        date_format = "%Y-%m-%d_%H:%M" if ":" in stamp else "%Y-%m-%d_%H-%M-%S"
+        try:
+            # Both save formats encode local wall time without an offset.
+            timestamp = datetime.strptime(stamp, date_format)  # noqa: DTZ007
+        except ValueError:
+            logger.warning(f"Failed to parse timestamp from filename: {path.name}")
+            continue
+        candidates.append((timestamp, path))
 
-    if not timestamped_files:
+    if not candidates:
         logger.warning("No valid timestamped simulation state files found")
         return None
 
-    # Sort by timestamp (newest first)
-    timestamped_files.sort(key=lambda x: x[1], reverse=True)
-
-    # Get the latest state file
-    latest_state_file = timestamped_files[0][0]
-    logger.info(
-        f"Found latest simulation state file: {os.path.basename(latest_state_file)}"
-    )
-
-    return latest_state_file
+    _, latest = max(candidates)
+    logger.info(f"Found latest simulation state file: {latest.name}")
+    return str(latest)
 
 
 if __name__ == "__main__":

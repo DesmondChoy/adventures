@@ -59,89 +59,49 @@ async def generate_test_state(
         use_mock: If True, return a mock state instead of running the simulation (not recommended)
 
     Returns:
-        A dictionary containing the generated state
+        The generated state, including its source under metadata.simulation.
+
+    Raises:
+        OSError: The requested output could not be written.
     """
-    # Track the source of the state for debugging
-    state_source = "unknown"
-
+    generated = None
+    generation_error = None
     if use_mock:
-        logger.warning(
-            "Using mock state instead of running simulation - this is not recommended for normal testing"
-        )
+        logger.info("Using requested mock state")
         state_source = "mock:hardcoded"
-        mock_state = await _create_mock_state(story_category, lesson_topic)
-        if output_file:
-            _save_state(mock_state, output_file)
-        return mock_state
+    else:
+        try:
+            # Keep offline mock generation independent of the networked simulation.
+            from tests.simulations.generate_all_chapters import generate_all_chapters
 
-    try:
-        logger.info(
-            f"Generating realistic test state with category={story_category}, topic={lesson_topic}"
-        )
-        state_source = "realistic:generate_all_chapters"
-
-        # Import the networked simulation only when it is actually requested.
-        from tests.simulations.generate_all_chapters import generate_all_chapters
-
-        # Generate the state using generate_all_chapters
-        state = await generate_all_chapters(story_category, lesson_topic)
-
-        if state is None:
-            logger.error("Failed to generate state using simulation")
-            logger.warning("Falling back to mock state - results may not be accurate")
-            state_source = "mock:fallback"
-            return await _create_mock_state(story_category, lesson_topic)
-
-        # Convert the state to a dictionary if it's not already
-        if hasattr(state, "dict"):
-            state_dict = state.dict()
+            generated = await generate_all_chapters(story_category, lesson_topic)
+        except Exception as error:
+            logger.exception("Simulation failed, using mock state")
+            state_source = "mock:error_fallback"
+            generation_error = str(error)
         else:
-            state_dict = state
+            if generated is None:
+                logger.warning("Simulation returned no state, using mock state")
+                state_source = "mock:fallback"
+            else:
+                state_source = "realistic:generate_all_chapters"
 
-        # Add source information to metadata for debugging
-        if "metadata" not in state_dict:
-            state_dict["metadata"] = {}
-        if "simulation" not in state_dict["metadata"]:
-            state_dict["metadata"]["simulation"] = {}
+    if generated is None:
+        state = await _create_mock_state(story_category, lesson_topic)
+    elif isinstance(generated, dict):
+        state = generated
+    else:
+        state = generated.model_dump(mode="json")
 
-        state_dict["metadata"]["simulation"]["state_source"] = state_source
-        state_dict["metadata"]["simulation"]["generation_timestamp"] = datetime.now(
-            timezone.utc
-        ).isoformat()
+    simulation = state.setdefault("metadata", {}).setdefault("simulation", {})
+    simulation["state_source"] = state_source
+    simulation["generation_timestamp"] = datetime.now(timezone.utc).isoformat()
+    if generation_error is not None:
+        simulation["error"] = generation_error
 
-        # Save to file if specified
-        if output_file:
-            _save_state(state_dict, output_file)
-
-        logger.info(
-            f"Successfully generated realistic test state (source: {state_source})"
-        )
-        return state_dict
-
-    # A failed live simulation must not make the offline test utility unusable.
-    except Exception as error:
-        logger.exception("Error generating test state")
-
-        # Return a mock state as fallback
-        logger.warning(
-            "Falling back to mock state due to error - results may not be accurate"
-        )
-        state_source = "mock:error_fallback"
-        mock_state = await _create_mock_state(story_category, lesson_topic)
-
-        # Add error information to metadata
-        if "metadata" not in mock_state:
-            mock_state["metadata"] = {}
-        if "simulation" not in mock_state["metadata"]:
-            mock_state["metadata"]["simulation"] = {}
-
-        mock_state["metadata"]["simulation"]["state_source"] = state_source
-        mock_state["metadata"]["simulation"]["error"] = str(error)
-        mock_state["metadata"]["simulation"]["generation_timestamp"] = datetime.now(
-            timezone.utc
-        ).isoformat()
-
-        return mock_state
+    if output_file is not None:
+        _save_state(state, output_file)
+    return state
 
 
 async def _create_mock_state(
