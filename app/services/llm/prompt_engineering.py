@@ -47,14 +47,6 @@ class LessonQuestion(TypedDict):
     explanation: str
 
 
-class LessonHistory(TypedDict):
-    """Structure of a lesson history entry."""
-
-    question: LessonQuestion
-    chosen_answer: str
-    is_correct: bool
-
-
 def _format_lesson_answers(lesson_question: LessonQuestion) -> str:
     """Format the lesson answers section consistently using markdown."""
     # Get the answers in their randomized order
@@ -74,10 +66,8 @@ def _get_phase_guidance(story_phase: str, state: AdventureState) -> str:
         story_phase: Current phase of the story
         state: Current adventure state containing story elements
     """
-    # Get base guidance for the phase
     base_guidance_text = BASE_PHASE_GUIDANCE.get(story_phase, "")
 
-    # If it's the Exposition phase, replace the adventure_topic placeholder
     if story_phase == "Exposition" and "non_random_elements" in state.metadata:
         adventure_topic = state.metadata["non_random_elements"].get("name", "")
         base_guidance_text = base_guidance_text.replace(
@@ -97,7 +87,6 @@ def build_system_prompt(state: AdventureState) -> str:
     agency_category = "choice"
     agency_name = "to be selected in chapter 1"
     
-    # If we're past chapter 1 and agency has been selected, use the actual values
     if state.current_chapter_number > 1 and "agency" in state.metadata:
         agency = state.metadata["agency"]
         agency_category = agency.get("category", "choice")
@@ -112,28 +101,18 @@ def build_system_prompt(state: AdventureState) -> str:
     )
 
 
-def _build_base_prompt(state: AdventureState) -> tuple[str, str, str]:
-    """Creates the base prompt with story state information.
-
-    Returns:
-        A tuple containing (formatted_story_history, story_phase, chapter_type)
-    """
-    # Build chapter history with decisions and outcomes
+def _build_base_prompt(state: AdventureState) -> tuple[str, str]:
+    """Return the formatted chapter history and current story phase."""
     chapter_history: list[str] = []
 
-    for chapter in state.chapters:  # type: ChapterData
-        # Add chapter number with proper formatting
+    for chapter in state.chapters:
         chapter_history.append(f"## Chapter {chapter.chapter_number}\n")
-
-        # Add the chapter content
         chapter_history.append(f"{chapter.content.strip()}\n")
 
-        # Add lesson outcomes for lesson chapters
         if chapter.chapter_type == ChapterType.LESSON and chapter.response:
             lesson_response = cast(
                 LessonResponse, chapter.response
             )  # Type cast since we know it's a LessonResponse
-            # Find the correct answer from the answers array
             correct_answer = next(
                 answer["text"]
                 for answer in lesson_response.question["answers"]
@@ -148,29 +127,15 @@ def _build_base_prompt(state: AdventureState) -> tuple[str, str, str]:
                 ]
             )
 
-        # Add story choices for story chapters
-        if chapter.chapter_type == ChapterType.STORY and chapter.response:
-            story_response = cast(
-                StoryResponse, chapter.response
-            )  # Type cast since we know it's a StoryResponse
-            chapter_history.append(f"\n**Choice Made**: {story_response.choice_text}\n")
+        if chapter.chapter_type in (ChapterType.STORY, ChapterType.REFLECT) and isinstance(
+            chapter.response, StoryResponse
+        ):
+            chapter_history.append(f"\n**Choice Made**: {chapter.response.choice_text}\n")
 
-        # Add separator between chapters
         if len(state.chapters) > 1 and chapter != state.chapters[-1]:
             chapter_history.append("---\n")
 
-    # Get story phase from state
-    story_phase = state.current_storytelling_phase
-
-    # Get current chapter type
-    chapter_type = state.planned_chapter_types[state.current_chapter_number - 1]
-
-    # Format the story history
-    formatted_story_history = "".join(
-        filter(None, chapter_history)
-    )  # filter(None) removes empty strings
-
-    return formatted_story_history, story_phase, chapter_type
+    return "".join(chapter_history), state.current_storytelling_phase
 
 
 def format_lesson_history(previous_lessons: List[LessonResponse]) -> str:
@@ -182,7 +147,6 @@ def format_lesson_history(previous_lessons: List[LessonResponse]) -> str:
             f"- **Chosen Answer**: {lesson.chosen_answer} ({'✓ Correct' if lesson.is_correct else '✗ Incorrect'})"
         )
         if not lesson.is_correct:
-            # Find the correct answer from the answers array
             correct_answer = next(
                 answer["text"]
                 for answer in lesson.question["answers"]
@@ -205,7 +169,6 @@ def process_consequences(
         answer["text"] for answer in lesson_question["answers"] if answer["is_correct"]
     )
 
-    # Get the explanation from the lesson question, or use a default if not available
     explanation = lesson_question.get("explanation", "")
 
     if is_correct:
@@ -229,8 +192,7 @@ def build_first_chapter_prompt(state: AdventureState) -> str:
     Args:
         state: The current adventure state
     """
-    # Get base prompt components
-    story_history, story_phase, _ = _build_base_prompt(state)
+    story_history, story_phase = _build_base_prompt(state)
 
     # Get random agency category, 3 formatted options, and extracted option names
     agency_category_name, agency_options, option_names = get_agency_category()
@@ -243,7 +205,6 @@ def build_first_chapter_prompt(state: AdventureState) -> str:
     # Clean options by removing visual details in brackets directly
     cleaned_agency_options = re.sub(r"\s*\[.*?\]\s*", " ", agency_options)
 
-    # Log agency category selection
     logger = logging.getLogger("story_app")
     logger.debug(f"First chapter: Using agency category: {agency_category_name}")
     logger.debug(f"Selected options: {', '.join(option_names)}")
@@ -270,6 +231,22 @@ def build_first_chapter_prompt(state: AdventureState) -> str:
     )
 
 
+def _lesson_context(
+    previous_lessons: list[LessonResponse] | None,
+    chapter_number: int,
+    default_guidance: str,
+) -> tuple[str, str]:
+    """Return the latest learning impact and the history for story or lesson chapters."""
+    if not previous_lessons:
+        return default_guidance, ""
+
+    last = previous_lessons[-1]
+    guidance = process_consequences(
+        last.is_correct, last.question, last.chosen_answer, chapter_number
+    )
+    return guidance, f"## Previous Learning\n{format_lesson_history(previous_lessons)}"
+
+
 def build_story_chapter_prompt(
     state: AdventureState,
     previous_lessons: Optional[List[LessonResponse]] = None,
@@ -280,41 +257,21 @@ def build_story_chapter_prompt(
         state: The current adventure state
         previous_lessons: Optional history of previous lesson responses
     """
-    # Get base prompt components
-    story_history, story_phase, _ = _build_base_prompt(state)
+    story_history, story_phase = _build_base_prompt(state)
 
-    # Get consequences guidance if there are previous lessons
-    if previous_lessons and len(previous_lessons) > 0:
-        last_lesson = previous_lessons[-1]
-        consequences_guidance = process_consequences(
-            last_lesson.is_correct,
-            last_lesson.question,
-            last_lesson.chosen_answer,
-            state.current_chapter_number,
-        )
-    else:
-        consequences_guidance = "Continue the narrative journey"
+    consequences_guidance, lesson_history = _lesson_context(
+        previous_lessons, state.current_chapter_number, "Continue the narrative journey"
+    )
 
-    # Format lesson history if available
-    lesson_history = ""
-    if previous_lessons and len(previous_lessons) > 0:
-        lesson_history = (
-            f"## Previous Learning\n{format_lesson_history(previous_lessons)}"
-        )
-
-    # Get agency guidance if available
     agency_guidance = ""
     if "agency" in state.metadata:
         agency = state.metadata["agency"]
 
-        # Special handling for climax phase
         if story_phase == "Climax":
             agency_type = agency.get("type", "choice")
             agency_name = agency.get("name", "from Chapter 1")
 
-            agency_guidance = AGENCY_GUIDANCE["climax"].format(
-                agency_type=agency_type, agency_name=agency_name
-            )
+            agency_guidance = AGENCY_GUIDANCE["climax"]
 
             logger = logging.getLogger("story_app")
             logger.debug(
@@ -327,14 +284,12 @@ Incorporate the character's {agency.get("type", "choice")} ({agency.get("name", 
 It should be present and meaningful without following a predictable pattern.
 """
 
-    # Get plot twist guidance if applicable
     plot_twist_guidance = ""
     if story_phase in PLOT_TWIST_GUIDANCE:
         plot_twist_guidance = PLOT_TWIST_GUIDANCE[story_phase].format(
             plot_twist=state.selected_plot_twist
         )
 
-    # Get choice instructions based on story phase
     choice_format = get_choice_instructions(story_phase)
 
     return STORY_CHAPTER_PROMPT.format(
@@ -365,32 +320,14 @@ def build_lesson_chapter_prompt(
         lesson_question: The question data for this lesson
         previous_lessons: Optional history of previous lesson responses
     """
-    # Get base prompt components
-    story_history, story_phase, _ = _build_base_prompt(state)
+    story_history, story_phase = _build_base_prompt(state)
 
-    # Format lesson answers
     formatted_answers = _format_lesson_answers(lesson_question)
 
-    # Get consequences guidance if there are previous lessons
-    if previous_lessons and len(previous_lessons) > 0:
-        last_lesson = previous_lessons[-1]
-        consequences_guidance = process_consequences(
-            last_lesson.is_correct,
-            last_lesson.question,
-            last_lesson.chosen_answer,
-            state.current_chapter_number,
-        )
-    else:
-        consequences_guidance = "Introduce a new learning opportunity"
+    consequences_guidance, lesson_history = _lesson_context(
+        previous_lessons, state.current_chapter_number, "Introduce a new learning opportunity"
+    )
 
-    # Format lesson history if available
-    lesson_history = ""
-    if previous_lessons and len(previous_lessons) > 0:
-        lesson_history = (
-            f"## Previous Learning\n{format_lesson_history(previous_lessons)}"
-        )
-
-    # Get agency guidance if available
     agency_guidance = ""
     if "agency" in state.metadata:
         agency = state.metadata["agency"]
@@ -429,16 +366,12 @@ def build_reflect_chapter_prompt(
         state: The current adventure state
         previous_lesson: The previous lesson response to reflect on
     """
-    # Get base prompt components
-    story_history, story_phase, _ = _build_base_prompt(state)
+    story_history, story_phase = _build_base_prompt(state)
 
-    # Get reflective technique
     reflective_technique = get_reflective_technique()
 
-    # Determine if the answer was correct
     is_correct = previous_lesson.is_correct
 
-    # Get the correct answer
     correct_answer = next(
         answer["text"]
         for answer in previous_lesson.question["answers"]
@@ -453,27 +386,22 @@ def build_reflect_chapter_prompt(
         else "Help the character understand the concept through thoughtful reflection."
     )
 
-    # Select the appropriate configuration
     config = REFLECT_CONFIG["correct"] if is_correct else REFLECT_CONFIG["incorrect"]
 
-    # Format the exploration_goal with the actual question
     formatted_exploration_goal = config["exploration_goal"].format(
         question=previous_lesson.question["question"]
     )
 
-    # Get agency guidance if available
     agency_guidance = ""
     if "agency" in state.metadata:
         agency = state.metadata["agency"]
         agency_type = agency.get("type", "choice")
         agency_name = agency.get("name", "from Chapter 1")
 
-        # Get the appropriate agency guidance
         agency_guidance = AGENCY_GUIDANCE[
             "correct" if is_correct else "incorrect"
         ].format(agency_type=agency_type, agency_name=agency_name)
 
-        # Log agency guidance selection
         logger = logging.getLogger("story_app")
         logger.debug(
             f"Using agency guidance for {'correct' if is_correct else 'incorrect'} answer"
@@ -536,9 +464,7 @@ def build_reflect_chapter_prompt(
         answer_status=config["answer_status"],
         correct_answer_info=config["correct_answer_info"].format(
             correct_answer=correct_answer
-        )
-        if not is_correct
-        else config["correct_answer_info"],
+        ),
         explanation_guidance=explanation_guidance,
         reflective_technique=reflective_technique,
         acknowledgment_guidance=config["acknowledgment_guidance"],
@@ -559,39 +485,19 @@ def build_conclusion_chapter_prompt(
         state: The current adventure state
         previous_lessons: Optional history of previous lesson responses
     """
-    # Get base prompt components
-    story_history, story_phase, _ = _build_base_prompt(state)
+    story_history, story_phase = _build_base_prompt(state)
 
-    # Get consequences guidance if there are previous lessons
-    consequences_guidance = ""
-    if previous_lessons and len(previous_lessons) > 0:
-        last_lesson = previous_lessons[-1]
-        consequences_guidance = process_consequences(
-            last_lesson.is_correct,
-            last_lesson.question,
-            last_lesson.chosen_answer,
-            state.current_chapter_number,
-        )
-
-    # Format lesson history if available
     lesson_history = ""
-    if previous_lessons and len(previous_lessons) > 0:
+    if previous_lessons:
         lesson_history = (
             f"## Learning Journey\n{format_lesson_history(previous_lessons)}"
         )
 
-    # Get agency guidance if available
     agency_resolution_guidance = (
         "Provide a satisfying resolution to the character's journey"
     )
     if "agency" in state.metadata:
-        agency = state.metadata["agency"]
-        agency_type = agency.get("type", "choice")
-        agency_name = agency.get("name", "from Chapter 1")
-
-        agency_resolution_guidance = AGENCY_GUIDANCE["conclusion"].format(
-            agency_type=agency_type, agency_name=agency_name
-        )
+        agency_resolution_guidance = AGENCY_GUIDANCE["conclusion"]
 
     return CONCLUSION_CHAPTER_PROMPT.format(
         chapter_number=state.current_chapter_number,
@@ -618,44 +524,26 @@ def build_user_prompt(
         lesson_question: Optional question data for lesson chapters
         previous_lessons: Optional history of previous lesson responses
     """
-    # Determine chapter type
     chapter_type = state.planned_chapter_types[state.current_chapter_number - 1]
 
-    # Get story phase
-    story_phase = state.current_storytelling_phase
+    phase_guidance = _get_phase_guidance(state.current_storytelling_phase, state)
 
-    # Get phase guidance
-    phase_guidance = _get_phase_guidance(story_phase, state)
-
-    # Build the appropriate user prompt based on chapter type
-    prompt = ""
     if chapter_type == ChapterType.STORY:
         if state.current_chapter_number == 1:
-            # For the first chapter, use the first chapter prompt
             prompt = build_first_chapter_prompt(state)
         else:
-            # For other story chapters, use the story chapter prompt
             prompt = build_story_chapter_prompt(state, previous_lessons)
     elif chapter_type == ChapterType.LESSON and lesson_question:
-        # For lesson chapters, use the lesson chapter prompt
         prompt = build_lesson_chapter_prompt(state, lesson_question, previous_lessons)
-    elif (
-        chapter_type == ChapterType.REFLECT
-        and previous_lessons
-        and len(previous_lessons) > 0
-    ):
-        # For reflect chapters, use the reflect chapter prompt
+    elif chapter_type == ChapterType.REFLECT and previous_lessons:
         prompt = build_reflect_chapter_prompt(state, previous_lessons[-1])
     elif chapter_type == ChapterType.CONCLUSION:
-        # For conclusion chapters, use the conclusion chapter prompt
         prompt = build_conclusion_chapter_prompt(state, previous_lessons)
     else:
-        # This should never happen, but just in case
         logger = logging.getLogger("story_app")
         logger.error(f"Unsupported chapter type: {chapter_type}")
         raise ValueError(f"Unsupported chapter type: {chapter_type}")
 
-    # Add phase guidance to the prompt if available
     if phase_guidance:
         prompt = f"{phase_guidance}\n\n{prompt}"
 
@@ -750,7 +638,6 @@ def build_prompt(
     Returns:
         A tuple containing (system_prompt, user_prompt)
     """
-    # Check if we have a prompt override in the context
     if context and "prompt_override" in context:
         # Use a simple system prompt for direct text generation
         system_prompt = (
@@ -759,10 +646,8 @@ def build_prompt(
         user_prompt = context["prompt_override"]
         return system_prompt, user_prompt
 
-    # Build the system prompt
     system_prompt = build_system_prompt(state)
 
-    # Build the user prompt
     user_prompt = build_user_prompt(state, lesson_question, previous_lessons)
 
     if context and context.get("validation_feedback"):

@@ -147,7 +147,7 @@ Your chapter should captivate young minds with vivid storytelling that makes the
 # User Prompt Templates
 # --------------------
 
-FIRST_CHAPTER_PROMPT = """# Current Context
+_CHAPTER_CONTEXT = """# Current Context
 - Chapter: {chapter_number} of {story_length}
 - Type: {chapter_type}
 - Phase: {story_phase}
@@ -156,7 +156,9 @@ FIRST_CHAPTER_PROMPT = """# Current Context
 # Story History
 {story_history}
 
-# Sensory Details
+"""
+
+FIRST_CHAPTER_PROMPT = _CHAPTER_CONTEXT + """# Sensory Details
 - Visual: {visuals} (bright, memorable images kids can picture)
 - Sound: {sounds} (engaging sounds that bring the story to life)
 - Scent: {smells} (familiar and fantastic smells kids can imagine)
@@ -185,16 +187,7 @@ FIRST_CHAPTER_PROMPT = """# Current Context
 3. Begin each choice with its assigned category and option name, followed by " - " and its action
 4. Each action should present open-ended possibilities without suggesting narrative conclusions."""
 
-STORY_CHAPTER_PROMPT = """# Current Context
-- Chapter: {chapter_number} of {story_length}
-- Type: {chapter_type}
-- Phase: {story_phase}
-- Progress: {correct_lessons}/{total_lessons} lessons correct
-
-# Story History
-{story_history}
-
-# Chapter Development Guidelines
+STORY_CHAPTER_PROMPT = _CHAPTER_CONTEXT + """# Chapter Development Guidelines
 1. Previous Impact: {consequences_guidance}
 {lesson_history}
 {agency_guidance}
@@ -205,16 +198,7 @@ STORY_CHAPTER_PROMPT = """# Current Context
 
 {choice_format}"""
 
-LESSON_CHAPTER_PROMPT = """# Current Context
-- Chapter: {chapter_number} of {story_length}
-- Type: {chapter_type}
-- Phase: {story_phase}
-- Progress: {correct_lessons}/{total_lessons} lessons correct
-
-# Story History
-{story_history}
-
-# Chapter Development Guidelines
+LESSON_CHAPTER_PROMPT = _CHAPTER_CONTEXT + """# Chapter Development Guidelines
 1. Previous Impact: {consequences_guidance}
 {lesson_history}
 {agency_guidance}
@@ -236,16 +220,7 @@ YOU MUST NOT:
 - Mention/Reference any of the Available Answers
 - Include interactive options in LESSON chapter `content`. The available answers above are provided for narrative context only and will be handled by the application."""
 
-REFLECT_CHAPTER_PROMPT = """# Current Context
-- Chapter: {chapter_number} of {story_length}
-- Type: {chapter_type}
-- Phase: {story_phase}
-- Progress: {correct_lessons}/{total_lessons} lessons correct
-
-# Story History
-{story_history}
-
-{reflective_technique}
+REFLECT_CHAPTER_PROMPT = _CHAPTER_CONTEXT + """{reflective_technique}
 
 # Chapter Development Guidelines
 1. Reflection Purpose: The character previously answered: "{question}" with "{chosen_answer}" ({answer_status})
@@ -268,16 +243,7 @@ Each choice should advance the plot in meaningful ways without being labeled as 
 2. Narrative Focus: All choices should be story-driven without any being labeled as "correct" or "incorrect"
 3. Character Growth: Each choice should reflect a different way the character might process or apply what they've learned"""
 
-CONCLUSION_CHAPTER_PROMPT = """# Current Context
-- Chapter: {chapter_number} of {story_length}
-- Type: {chapter_type}
-- Phase: {story_phase}
-- Progress: {correct_lessons}/{total_lessons} lessons correct
-
-# Story History
-{story_history}
-
-# Chapter Development Guidelines
+CONCLUSION_CHAPTER_PROMPT = _CHAPTER_CONTEXT + """# Chapter Development Guidelines
 1. Conclusion Purpose: Provide a satisfying resolution to the journey
 {lesson_history}
 
@@ -467,19 +433,9 @@ def get_agency_category() -> Tuple[str, str, List[str]]:
     # Categories with options formatted as "Name [Visual details for image generation] - Description"
     # The square brackets won't be shown to users but will be used for image generation
 
-    # Select a random category
     category_name = random.choice(list(categories.keys()))
-
-    # Get all options for this category
-    all_options = categories[category_name]
-
-    # Randomly select exactly 3 options
-    selected_options = random.sample(all_options, 3)
-
-    # Format the selected options
-    formatted_options = "\n".join([f"- {option}" for option in selected_options])
-
-    # Extract just the names for use in the template (everything before the first '[')
+    selected_options = random.sample(categories[category_name], 3)
+    formatted_options = "\n".join(f"- {option}" for option in selected_options)
     option_names = [opt.split("[")[0].strip() for opt in selected_options]
 
     return category_name, formatted_options, option_names
@@ -642,6 +598,7 @@ The protagonist has a special "agency" element (an item, companion, role, or abi
 # INPUTS
 
 - SCENE_DESCRIPTION (Prioritize this scene): "{image_scene_description}"
+- BASE_PROTAGONIST_DESCRIPTION: "{protagonist_description}"
 - PROTAGONIST_AGENCY_ELEMENTS:
    - AGENCY_CATEGORY: "{agency_category}"
    - AGENCY_NAME: "{agency_name}"
@@ -733,9 +690,8 @@ OUTPUT FORMAT:
 Return ONLY a valid JSON object with the updated character visuals, formatted exactly like this:
 ```json
 {
-  "Character Name": "Visual description that includes appearance, clothing, and distinctive features",
-  "Another Character": "Their visual description...",
-  ...
+  "Mina": "A girl with curly black hair and a green cloak fastened by a silver leaf pin.",
+  "Taro": "A juggler with purple hair and silver bells on his costume."
 }
 ```
 
