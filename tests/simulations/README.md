@@ -105,8 +105,10 @@ arrives. Incomplete runs exit with a nonzero status and produce no state file.
 
 ### Turn a saved state into summary data
 
-`generate_chapter_summaries.py` works from simulation state JSON files, not
-from raw logs:
+`generate_chapter_summaries.py` reads a simulation state JSON file. The React
+export counts the story chapters in the file, excludes the additional
+`SUMMARY` entry and grades only recorded answers. An empty file containing
+`{}` produces zero chapters and zero answers.
 
 ```bash
 # Use the latest simulation_state_*.json file and print summaries only

@@ -19,7 +19,7 @@ import os
 import re
 import sys
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 # Add project root to path for imports
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -27,9 +27,12 @@ project_root = os.path.abspath(os.path.join(script_dir, "../.."))
 sys.path.insert(0, project_root)
 
 # Import necessary components
+from app.models.story import ChapterType  # noqa: E402
 from app.services.llm.base import BaseLLMService  # noqa: E402
 from app.services.llm.factory import LLMServiceFactory  # noqa: E402
 from app.services.llm.prompt_templates import SUMMARY_CHAPTER_PROMPT  # noqa: E402
+from app.services.summary.question_processor import QuestionProcessor  # noqa: E402
+from app.utils.case_conversion import snake_to_camel_dict  # noqa: E402
 
 # Configure logging
 logging.basicConfig(
@@ -225,6 +228,47 @@ async def generate_chapter_summary(
                 raise Exception(f"Summary generation failed after all retries: {e}")
 
 
+def _mapping(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _simulation_metadata(state: dict) -> dict:
+    return _mapping(state.get("simulation_metadata")) or _mapping(
+        _mapping(state.get("metadata")).get("simulation_metadata")
+    )
+
+
+def _records(value: Any) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [row for row in value if isinstance(row, dict)]
+
+
+def _story_chapters(state: dict) -> list[dict]:
+    """Exclude SUMMARY and malformed records from both the recap list and count."""
+    chapters = []
+    for chapter in _records(state.get("chapters")):
+        try:
+            chapter_type = ChapterType(chapter.get("chapter_type"))
+        except ValueError:
+            continue
+        if chapter_type != ChapterType.SUMMARY:
+            chapters.append(chapter)
+    return chapters
+
+
+def _recorded_choice(metadata: dict, chapter_number: int) -> str | None:
+    for choice in _records(metadata.get("random_choices")):
+        text = choice.get("choice_text")
+        if (
+            choice.get("chapter_number") == chapter_number
+            and isinstance(text, str)
+            and text.strip()
+        ):
+            return text
+    return None
+
+
 async def load_chapter_content(chapter_number: int, state_file: str) -> Dict[str, Any]:
     """Load chapter content from a simulation state JSON file with strict error handling.
 
@@ -246,12 +290,9 @@ async def load_chapter_content(chapter_number: int, state_file: str) -> Dict[str
     with open(state_file, "r") as f:
         state_data = json.load(f)
 
-    # Extract chapters array
-    chapters = state_data.get("chapters", [])
-
     # Find the chapter with the matching chapter_number
     chapter_data = None
-    for chapter in chapters:
+    for chapter in _story_chapters(state_data):
         if chapter.get("chapter_number") == chapter_number:
             chapter_data = chapter
             break
@@ -266,16 +307,8 @@ async def load_chapter_content(chapter_number: int, state_file: str) -> Dict[str
     chapter_content = chapter_data.get("content")
     chapter_type = chapter_data.get("chapter_type")
 
-    # Find the choice made for this chapter from simulation_metadata
-    chosen_choice = "No choice recorded"
-    if (
-        "simulation_metadata" in state_data
-        and "random_choices" in state_data["simulation_metadata"]
-    ):
-        for choice in state_data["simulation_metadata"]["random_choices"]:
-            if choice.get("chapter_number") == chapter_number:
-                chosen_choice = choice.get("choice_text", "No choice recorded")
-                break
+    metadata = _simulation_metadata(state_data)
+    chosen_choice = _recorded_choice(metadata, chapter_number) or "No choice recorded"
 
     # For CONCLUSION chapter (10), there's no choice, so use a standard placeholder
     # This ensures consistent parameters to generate_chapter_summary for all chapters
@@ -400,344 +433,79 @@ async def generate_all_chapter_summaries(
     return summaries
 
 
-def extract_educational_questions(state_data: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Extract educational questions and answers from the state data.
+def extract_educational_questions(state_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Recover graded answers in chapter order, using older simulation logs as needed."""
+    metadata = _simulation_metadata(state_data)
+    saved = _records(state_data.get("lesson_questions"))
+    events = _records(metadata.get("log_events"))
+    questions = {}
 
-    Args:
-        state_data: The complete state data from the simulation
+    def record(data: dict) -> bool:
+        normalized = QuestionProcessor.normalize_question(data)
+        if normalized is None:
+            return False
+        questions.setdefault(normalized["question"], snake_to_camel_dict(normalized))
+        return True
 
-    Returns:
-        A list of educational questions with user answers
-    """
-    questions = []
+    for chapter in _story_chapters(state_data):
+        if ChapterType(chapter["chapter_type"]) != ChapterType.LESSON:
+            continue
 
-    # Extract chapters array and simulation metadata
-    chapters = state_data.get("chapters", [])
-    random_choices = state_data.get("simulation_metadata", {}).get("random_choices", [])
+        response = _mapping(chapter.get("response"))
+        question = _mapping(chapter.get("question")) or _mapping(
+            response.get("question")
+        )
+        text = question.get("question")
+        matching = [row for row in saved if row.get("question") == text]
+        if any(record({**question, **row}) for row in matching):
+            continue
 
-    # Print debug information
-    logger.info("Extracting educational questions...")
-    logger.info(f"Found {len(chapters)} chapters")
-    logger.info(f"Found {len(random_choices)} recorded choices")
+        # Older exports can store the answer key only in lesson_questions.
+        if matching:
+            question = {**matching[0], **question}
 
-    # Create a mapping of chapter numbers to choices
-    chapter_choices = {}
-    for choice in random_choices:
-        chapter_number = choice.get("chapter_number")
-        if chapter_number:
-            chapter_choices[chapter_number] = choice
-            logger.debug(
-                f"Mapped choice for chapter {chapter_number}: {choice['choice_text']}"
+        # LessonResponse.question contains the entire question, not just its text.
+        if record({**question, **response, "question": text}):
+            continue
+
+        number = chapter.get("chapter_number")
+        if not isinstance(number, int) or number < 1:
+            continue
+        choice = _recorded_choice(metadata, number)
+        if choice and record({**question, "chosen_answer": choice}):
+            continue
+
+        chapter_events = {
+            event.get("event"): event
+            for event in events
+            if event.get("chapter_number") == number
+            and event.get("event") in ("LESSON_QUESTION", "LESSON_ANSWER")
+        }
+        if "LESSON_QUESTION" in chapter_events and "LESSON_ANSWER" in chapter_events:
+            record(
+                {**chapter_events["LESSON_QUESTION"], **chapter_events["LESSON_ANSWER"]}
             )
 
-    # Check if lesson_questions is already populated in the state
-    if state_data.get("lesson_questions") and len(state_data["lesson_questions"]) > 0:
-        logger.info(
-            f"Using {len(state_data['lesson_questions'])} pre-populated lesson questions"
-        )
-
-        # Process each lesson question and match with user answers
-        for question_data in state_data["lesson_questions"]:
-            # Find the chapter number for this question
-            chapter_number = None
-            for chapter in chapters:
-                # Get chapter type and convert to lowercase for case-insensitive comparison
-                chapter_type = str(chapter.get("chapter_type", "")).lower()
-
-                # Check if this is a lesson chapter with a matching question
-                if (
-                    chapter_type == "lesson"
-                    and chapter.get("question")
-                    and chapter["question"].get("question")
-                    == question_data.get("question")
-                ):
-                    chapter_number = chapter.get("chapter_number")
-                    break
-
-            if not chapter_number:
-                logger.warning(
-                    f"Could not find chapter for question: {question_data.get('question')}"
-                )
-                # Even if we can't find the chapter, still include the question
-                # This ensures questions are not lost due to chapter matching issues
-
-                # Create question object with default values
-                question_obj = {
-                    "question": question_data.get("question", "Unknown question"),
-                    "userAnswer": "No answer recorded",
-                    "isCorrect": False,
-                    "explanation": question_data.get("explanation", ""),
-                }
-
-                # Add correct answer if available
-                correct_answer = None
-                for answer in question_data.get("answers", []):
-                    if answer.get("is_correct"):
-                        correct_answer = answer.get("text")
-                        break
-
-                if correct_answer:
-                    question_obj["correctAnswer"] = correct_answer
-
-                questions.append(question_obj)
-                logger.info(
-                    f"Added question without chapter match: {question_obj['question']}"
-                )
-                continue
-
-            # Find the choice made for this chapter
-            choice = chapter_choices.get(chapter_number)
-            chosen_answer = (
-                choice.get("choice_text", "No answer") if choice else "No answer"
-            )
-
-            # Determine if the answer was correct
-            correct_answer = None
-            is_correct = False
-
-            # Try to find correct answer in question_data
-            for answer in question_data.get("answers", []):
-                if answer.get("is_correct"):
-                    correct_answer = answer.get("text")
-                    # Check if the chosen answer matches the correct answer
-                    if chosen_answer == correct_answer:
-                        is_correct = True
-                    break
-
-            # If no correct answer found, try to get it from correct_answer field
-            if not correct_answer:
-                correct_answer = question_data.get("correct_answer")
-                is_correct = (
-                    chosen_answer == correct_answer if correct_answer else False
-                )
-
-            # Create question object in the format expected by EducationalCard
-            question_obj = {
-                "question": question_data.get("question", "Unknown question"),
-                "userAnswer": chosen_answer,
-                "isCorrect": is_correct,
-                "explanation": question_data.get("explanation", ""),
-            }
-
-            # Add correct answer if user was wrong
-            if not is_correct and correct_answer:
-                question_obj["correctAnswer"] = correct_answer
-
-            questions.append(question_obj)
-            logger.info(
-                f"Processed question from lesson_questions: {question_obj['question']}"
-            )
-    else:
-        # Find all LESSON chapters with questions
-        lesson_chapters = []
-        for chapter in chapters:
-            chapter_number = chapter.get("chapter_number")
-            # Get chapter type and convert to lowercase for case-insensitive comparison
-            chapter_type = str(chapter.get("chapter_type", "")).lower()
-
-            if chapter_type == "lesson" and "question" in chapter and chapter_number:
-                lesson_chapters.append(chapter_number)
-                question_data = chapter["question"]
-                if not question_data:
-                    logger.warning(f"Empty question data in chapter {chapter_number}")
-                    continue
-
-                logger.info(f"Processing LESSON chapter {chapter_number}")
-
-                # Find the choice made for this chapter
-                choice = chapter_choices.get(chapter_number)
-                chosen_answer = (
-                    choice.get("choice_text", "No answer") if choice else "No answer"
-                )
-
-                logger.debug(f"Chapter {chapter_number} choice: {choice}")
-                logger.debug(f"Chapter {chapter_number} chosen answer: {chosen_answer}")
-
-                # Find the correct answer and determine if the chosen answer was correct
-                correct_answer = None
-                is_correct = False
-                for answer in question_data.get("answers", []):
-                    if answer.get("is_correct"):
-                        correct_answer = answer.get("text")
-                        # Check if the chosen answer matches the correct answer
-                        if chosen_answer == correct_answer:
-                            is_correct = True
-                        break
-
-                # Create question object
-                question_obj = {
-                    "question": question_data.get("question", "Unknown question"),
-                    "userAnswer": chosen_answer,
-                    "isCorrect": is_correct,
-                    "explanation": question_data.get("explanation", ""),
-                }
-
-                # Add correct answer if user was wrong
-                if not is_correct and correct_answer:
-                    question_obj["correctAnswer"] = correct_answer
-
-                questions.append(question_obj)
-                logger.info(
-                    f"Added question from chapter {chapter_number}: {question_obj['question']}"
-                )
-
-        # Print debug information
-        logger.info(f"Found {len(lesson_chapters)} LESSON chapters with questions")
-        logger.info(f"Extracted {len(questions)} questions")
-
-        # If no questions were found but we know there should be some (based on lesson chapters),
-        # check the event logs in the simulation metadata for LESSON_QUESTION and LESSON_ANSWER events
-        if len(questions) == 0 and len(lesson_chapters) > 0:
-            logger.warning("No questions extracted from chapters, checking event logs")
-
-            # Look for LESSON_QUESTION events in the log data
-            log_events = state_data.get("simulation_metadata", {}).get("log_events", [])
-            question_events = [
-                e for e in log_events if e.get("event") == "LESSON_QUESTION"
-            ]
-            answer_events = [e for e in log_events if e.get("event") == "LESSON_ANSWER"]
-
-            if question_events:
-                logger.info(f"Found {len(question_events)} question events in logs")
-
-                for q_event in question_events:
-                    # Find matching answer event
-                    chapter_number = q_event.get("chapter_number")
-                    matching_answer = next(
-                        (
-                            a
-                            for a in answer_events
-                            if a.get("chapter_number") == chapter_number
-                        ),
-                        None,
-                    )
-
-                    if matching_answer:
-                        question_obj = {
-                            "question": q_event.get("question", "Unknown question"),
-                            "userAnswer": matching_answer.get(
-                                "selected_answer", "No answer"
-                            ),
-                            "isCorrect": matching_answer.get("is_correct", False),
-                            "explanation": q_event.get("explanation", ""),
-                        }
-
-                        # Add correct answer if user was wrong
-                        if not question_obj["isCorrect"]:
-                            question_obj["correctAnswer"] = matching_answer.get(
-                                "correct_answer"
-                            )
-
-                        questions.append(question_obj)
-                        logger.info(
-                            f"Added question from event logs: {question_obj['question']}"
-                        )
-
-    # If we still have no questions but know there should be some, log an error
-    if len(questions) == 0 and len(lesson_chapters) > 0:
-        logger.error("Failed to extract any questions despite finding LESSON chapters")
-        logger.error(
-            "This indicates a problem with the simulation state or extraction logic"
-        )
-        # Add a fallback question to ensure the summary page has at least one question
-        questions.append(
-            {
-                "question": "What did you learn from this adventure?",
-                "userAnswer": "The adventure was completed successfully",
-                "isCorrect": True,
-                "explanation": "This is a placeholder question because no actual questions could be extracted.",
-            }
-        )
-        logger.info("Added fallback question to ensure summary page has content")
-
-    # If we have chapters but no questions were found at all, add a fallback question
-    if len(questions) == 0 and len(chapters) > 0:
-        logger.warning("No questions found at all, adding fallback question")
-        questions.append(
-            {
-                "question": "What did you learn from this adventure?",
-                "userAnswer": "The adventure was completed successfully",
-                "isCorrect": True,
-                "explanation": "This is a placeholder question because no actual questions could be extracted.",
-            }
-        )
-        logger.info("Added fallback question to ensure summary page has content")
-
-    return questions
+    # A saved answer can outlive its chapter in a partial export.
+    for row in saved:
+        record(row)
+    for row in _records(metadata.get("lesson_questions")):
+        record(row)
+    return list(questions.values())
 
 
-def calculate_summary_statistics(state_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Calculate statistics for the adventure summary.
-
-    Args:
-        state_data: The complete state data from the simulation
-
-    Returns:
-        Statistics about the adventure for the summary page
-    """
-    # Count actual chapters in the state data
-    chapters = state_data.get("chapters", [])
-
-    # Use the actual number of chapters if available, otherwise fall back to story_length
-    if chapters:
-        chapters_completed = len(chapters)
-        logger.info(f"Using actual chapter count: {chapters_completed}")
-    else:
-        # Fall back to story_length if no chapters are found
-        chapters_completed = state_data.get("story_length", 10)
-        logger.info(f"No chapters found, using story_length: {chapters_completed}")
-
-    # Extract educational questions to count them
-    try:
-        educational_questions = extract_educational_questions(state_data)
-
-        # Count questions and correct answers
-        questions_answered = len(educational_questions)
-        correct_answers = sum(
-            1 for q in educational_questions if q.get("isCorrect", False)
-        )
-
-        logger.info(
-            f"Statistics: {questions_answered} questions answered, {correct_answers} correct"
-        )
-    except Exception as e:
-        # If question extraction fails, use fallback values
-        logger.error(f"Error extracting educational questions: {e}")
-        logger.info("Using fallback values for questions and correct answers")
-
-        # Count LESSON chapters as a fallback for questions_answered
-        lesson_chapters = sum(
-            1 for ch in chapters if str(ch.get("chapter_type", "")).lower() == "lesson"
-        )
-
-        questions_answered = max(1, lesson_chapters)  # At least 1 question
-        correct_answers = questions_answered // 2  # Assume half correct as fallback
-
-        logger.info(
-            f"Fallback statistics: {questions_answered} questions answered, {correct_answers} correct"
-        )
-
-    # Use a standard time spent value for simulations (actual implementation uses telemetry)
-    time_spent = "-- mins"
-
-    # Ensure we don't have more correct answers than questions
-    if correct_answers > questions_answered:
-        logger.warning(
-            f"More correct answers ({correct_answers}) than questions ({questions_answered}), adjusting"
-        )
-        correct_answers = questions_answered
-
-    # Ensure we have at least one question for the statistics
-    if questions_answered == 0:
-        logger.warning("No questions found, setting to 1 for statistics")
-        questions_answered = 1
-        correct_answers = 1  # Assume correct for better user experience
+def calculate_summary_statistics(
+    state_data: dict[str, Any], questions: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Count recorded chapters and the same graded answers displayed in the preview."""
+    if questions is None:
+        questions = extract_educational_questions(state_data)
 
     return {
-        "chaptersCompleted": chapters_completed,
-        "questionsAnswered": questions_answered,
-        "timeSpent": time_spent,
-        "correctAnswers": correct_answers,
+        "chaptersCompleted": len(_story_chapters(state_data)),
+        "questionsAnswered": len(questions),
+        "timeSpent": "-- mins",
+        "correctAnswers": sum(q["isCorrect"] for q in questions),
     }
 
 
@@ -786,8 +554,7 @@ async def generate_react_summary_data(
     # Extract educational questions
     educational_questions = extract_educational_questions(state_data)
 
-    # Calculate statistics (this already counts correct answers from educational_questions)
-    statistics = calculate_summary_statistics(state_data)
+    statistics = calculate_summary_statistics(state_data, educational_questions)
 
     logger.info(f"Generated statistics: {statistics}")
 
