@@ -178,3 +178,92 @@ async def _assert_ignored(monkeypatch, state, choice):
     )
     assert state.model_dump() == before
     generation.assert_not_awaited()
+
+
+def test_new_adventure_records_lesson_topic():
+    from app.services.chapter_manager import ChapterManager
+
+    state = ChapterManager.initialize_adventure_state(
+        10, "Astronomy", "clockwork_sky_city"
+    )
+    assert state.model_dump(mode="json")["metadata"]["lesson_topic"] == "Astronomy"
+
+
+@pytest.mark.parametrize("hint", ["unknown", "Human Body"])
+async def test_direct_resume_uses_saved_topic_for_next_lesson(
+    monkeypatch, lesson, hint
+):
+    import json
+
+    import httpx
+
+    from app.services.websocket import content_generator, image_generator
+    from tests.helpers.supabase_storage import mock_storage
+
+    owner = uuid4()
+    adventure_id = str(uuid4())
+    saved = lesson.model_dump(mode="json")
+    saved["chapters"] = saved["chapters"][:1]
+    saved["chapters"][0]["response"] = None
+    saved["metadata"] = {"story_category": "clockwork_sky_city"}
+    row = {
+        "id": adventure_id,
+        "user_id": str(owner),
+        "client_uuid": None,
+        "is_complete": False,
+        "state_data": saved,
+        "story_category": "clockwork_sky_city",
+        "lesson_topic": "Astronomy",
+    }
+    writes = []
+
+    def handle(request):
+        if request.method == "PATCH":
+            writes.append(json.loads(request.content))
+            return httpx.Response(200, json=[{"id": adventure_id}])
+        fields = request.url.params["select"].split(",")
+        return httpx.Response(200, json=[{field: row[field] for field in fields}])
+
+    async def generate(*, question, **kwargs):
+        return ChapterContent(content="Think.", choices=create_lesson_choices(question))
+
+    monkeypatch.setattr(
+        websocket_router, "verify_supabase_access_token", AsyncMock(return_value=owner)
+    )
+    monkeypatch.setattr(websocket_router, "TelemetryService", AsyncMock)
+    monkeypatch.setattr(websocket_router, "stream_chapter_content", AsyncMock())
+    monkeypatch.setattr(choice_processor, "_telemetry_service", AsyncMock())
+    monkeypatch.setattr(
+        content_generator, "generate_chapter_content_with_retries", generate
+    )
+    monkeypatch.setattr(
+        "app.services.character_sheet.start_character_sheet_task", lambda state: None
+    )
+    monkeypatch.setattr(
+        image_generator, "start_image_generation_tasks", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(stream_handler, "execute_deferred_task_factories", AsyncMock())
+    websocket = AsyncMock(spec=WebSocket)
+    websocket.client.host = "topic-test"
+    websocket.receive_json.side_effect = [
+        {"choice": "resume_specific_adventure", "adventure_id_to_resume": adventure_id},
+        {
+            "state": saved,
+            "choice": {"chapter_number": 1, "id": "chapter_1_0", "text": "Left"},
+        },
+        WebSocketDisconnect(),
+    ]
+    with mock_storage(handle) as storage:
+        monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
+        await websocket_router.story_websocket(
+            websocket, "unknown", hint, None, None, "verified-token", adventure_id
+        )
+    loaded = websocket.send_json.await_args_list[0].args[0]
+    assert loaded["type"] == "adventure_loaded"
+    assert loaded["story_category"] == "clockwork_sky_city"
+    assert loaded["lesson_topic"] == "Astronomy"
+    assert len(writes) == 1
+    assert writes[0]["user_id"] == str(owner)
+    updated = writes[0]["state_data"]
+    assert updated["metadata"]["lesson_topic"] == "Astronomy"
+    assert updated["chapters"][1]["question"]["topic"] == "Astronomy"

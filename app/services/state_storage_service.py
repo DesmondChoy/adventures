@@ -23,6 +23,14 @@ def has_final_chapter(chapters: object) -> bool:
     return chapter_type(chapters[-1]) == "conclusion"
 
 
+def restore_adventure_context(metadata: dict, record: dict) -> None:
+    """Older saves kept the selected topic only in the adventure row."""
+    for key in ("story_category", "lesson_topic"):
+        value = record.get(key)
+        if isinstance(value, str) and value.strip() and value != "unknown":
+            metadata[key] = value
+
+
 def stored_snapshot(state_data: dict, is_complete: bool) -> dict:
     """Distinguish a checkpoint waiting for reveal from a completed import.
 
@@ -364,7 +372,10 @@ class StateStorageService:
         try:
             response = (
                 self.supabase.table("adventures")
-                .select("id, user_id, client_uuid, is_complete, state_data")
+                .select(
+                    "id, user_id, client_uuid, is_complete, "
+                    "story_category, lesson_topic, state_data"
+                )
                 .eq("id", adventure_id)
                 .maybe_single()
                 .execute()

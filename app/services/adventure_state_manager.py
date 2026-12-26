@@ -12,9 +12,6 @@ from app.models.story import (
 from app.services.chapter_manager import ChapterManager
 
 logger = logging.getLogger("story_app")
-_CHAPTER_TYPE_BY_VALUE = {
-    chapter_type.value: chapter_type for chapter_type in ChapterType
-}
 
 
 class StateValidationError(Exception):
@@ -403,61 +400,20 @@ class AdventureStateManager:
             stored_state = correct_saved_helium_lesson(stored_state)
             logger.debug(f"Stored state keys: {list(stored_state.keys())}")
 
-            # Ensure required narrative elements are present
-            narrative_elements = stored_state.get("selected_narrative_elements", {})
-            if not narrative_elements or not isinstance(narrative_elements, dict):
-                logger.warning("Missing or invalid narrative elements, using defaults")
-                narrative_elements = {
-                    "settings": "Default Setting",
-                    "characters": "Default Characters",
-                    "objects": "Default Objects",
-                    "events": "Default Events",
-                }
-            elif not all(
-                k in narrative_elements
-                for k in ["settings", "characters", "objects", "events"]
-            ):
-                # Fill in any missing keys with defaults
-                defaults = {
-                    "settings": "Default Setting",
-                    "characters": "Default Characters",
-                    "objects": "Default Objects",
-                    "events": "Default Events",
-                }
-                for key, default_value in defaults.items():
-                    if key not in narrative_elements:
-                        narrative_elements[key] = default_value
-                        logger.warning(
-                            f"Added missing narrative element '{key}' with default value"
-                        )
+            # Copy saved details over the keys required by AdventureState.
+            narrative_elements = {"settings": "Default Setting"}
+            saved_elements = stored_state.get("selected_narrative_elements")
+            if isinstance(saved_elements, dict):
+                narrative_elements.update(saved_elements)
 
-            # Ensure required sensory details are present
-            sensory_details = stored_state.get("selected_sensory_details", {})
-            if not sensory_details or not isinstance(sensory_details, dict):
-                logger.warning("Missing or invalid sensory details, using defaults")
-                sensory_details = {
-                    "visuals": "Default Visual",
-                    "sounds": "Default Sound",
-                    "smells": "Default Smell",
-                    "textures": "Default Texture",
-                }
-            elif not all(
-                k in sensory_details
-                for k in ["visuals", "sounds", "smells", "textures"]
-            ):
-                # Fill in any missing keys with defaults
-                defaults = {
-                    "visuals": "Default Visual",
-                    "sounds": "Default Sound",
-                    "smells": "Default Smell",
-                    "textures": "Default Texture",
-                }
-                for key, default_value in defaults.items():
-                    if key not in sensory_details:
-                        sensory_details[key] = default_value
-                        logger.warning(
-                            f"Added missing sensory detail '{key}' with default value"
-                        )
+            sensory_details = {
+                "visuals": "Default Visual",
+                "sounds": "Default Sound",
+                "smells": "Default Smell",
+            }
+            saved_details = stored_state.get("selected_sensory_details")
+            if isinstance(saved_details, dict):
+                sensory_details.update(saved_details)
 
             # Ensure required string fields are not empty
             required_string_fields = {
@@ -474,63 +430,46 @@ class AdventureStateManager:
                     )
                     stored_state[field] = default_value
 
-            # Ensure chapters array exists and is properly formatted
+            story_length = stored_state.get("story_length", 10)
+            if isinstance(story_length, str):
+                story_length = int(story_length)
+            if type(story_length) is not int:
+                raise TypeError("Invalid saved story length")
             chapters = stored_state.get("chapters", [])
             if not isinstance(chapters, list):
-                logger.warning("Invalid chapters format, using empty list")
-                chapters = []
+                raise TypeError("Invalid saved chapter history")
+            raw_plan = stored_state.get("planned_chapter_types")
+            if raw_plan is None:
+                raw_plan = []
+            if not isinstance(raw_plan, list):
+                raise TypeError("Invalid saved chapter plan")
+            # A damaged or padded plan still has a usable prefix. Recorded
+            # chapter types are checked separately and must be recognizable.
+            saved_plan = []
+            for value in raw_plan:
+                try:
+                    saved_plan.append(ChapterType(value))
+                except ValueError:
+                    break
 
-            # Process chapters to ensure they have valid chapter_content
-            for chapter in chapters:
-                # Ensure chapter_content exists and has required fields
-                if "chapter_content" not in chapter or not chapter["chapter_content"]:
-                    logger.warning(
-                        f"Missing chapter_content for chapter {chapter.get('chapter_number', 'unknown')}, creating default"
-                    )
-                    chapter["chapter_content"] = {
-                        "content": chapter.get("content", ""),
-                        "choices": [],
-                    }
-                elif "choices" not in chapter["chapter_content"]:
-                    logger.warning(
-                        f"Missing choices in chapter_content for chapter {chapter.get('chapter_number', 'unknown')}, creating empty list"
-                    )
-                    chapter["chapter_content"]["choices"] = []
+            for index, chapter in enumerate(chapters):
+                recorded = chapter.get("chapter_type")
+                if recorded is None and index + 1 < story_length:
+                    # Older exports can omit the type. Never infer an ending.
+                    if chapter.get("question") is not None:
+                        recorded = ChapterType.LESSON
+                    elif index < len(saved_plan):
+                        recorded = saved_plan[index]
+                    else:
+                        recorded = ChapterType.STORY
+                chapter["chapter_type"] = ChapterType(recorded)
 
-                # Handle chapter_type case sensitivity and ensure chapter 10 is CONCLUSION
-                if "chapter_type" in chapter:
-                    chapter_number = chapter.get("chapter_number", 0)
-
-                    # Log the original chapter type for debugging
-                    logger.debug(
-                        f"Original chapter_type for chapter {chapter_number}: {chapter['chapter_type']} (type: {type(chapter['chapter_type'])})"
-                    )
-
-                    # Convert chapter_type to proper ChapterType enum
-                    if isinstance(chapter["chapter_type"], str):
-                        chapter_type_str = chapter["chapter_type"].lower()
-                        logger.debug(
-                            f"Converted chapter_type to lowercase: {chapter_type_str}"
-                        )
-
-                        mapped_type = _CHAPTER_TYPE_BY_VALUE.get(chapter_type_str)
-                        if mapped_type is None:
-                            logger.warning(
-                                f"Unrecognized chapter_type '{chapter_type_str}' for chapter {chapter_number}, defaulting to STORY"
-                            )
-                            mapped_type = ChapterType.STORY
-                        chapter["chapter_type"] = mapped_type
-                        logger.debug(
-                            f"Mapped chapter {chapter_number} type to {mapped_type.value}"
-                        )
-
-                # Special handling for the last chapter - force it to be CONCLUSION
-                chapter_number = chapter.get("chapter_number")
-                if chapter_number == stored_state.get("story_length", 10):
-                    logger.info(
-                        f"Setting last chapter {chapter_number} type to ChapterType.CONCLUSION (was: {chapter.get('chapter_type', 'unknown')})"
-                    )
-                    chapter["chapter_type"] = ChapterType.CONCLUSION
+                # The lesson correction copies chapter dictionaries, but their
+                # nested content can still belong to the caller.
+                content = dict(chapter.get("chapter_content") or {})
+                content.setdefault("content", chapter.get("content", ""))
+                content.setdefault("choices", [])
+                chapter["chapter_content"] = content
 
                 # For story chapters, ensure exactly 3 choices
                 if (
@@ -550,144 +489,9 @@ class AdventureStateManager:
                         )
                     chapter["chapter_content"]["choices"] = choices
 
-            # Ensure other required fields exist
-            if "story_length" not in stored_state:
-                stored_state["story_length"] = 10
-                logger.warning("Missing story_length, using default value of 10")
-
-            # Handle planned_chapter_types - ensure they exist and are converted to ChapterType enum
-            if (
-                "planned_chapter_types" not in stored_state
-                or not stored_state["planned_chapter_types"]
-            ):
-                # CORRUPTION FIX: If we have existing chapters but no planned_chapter_types,
-                # attempt to reconstruct the sequence from chapter content and types
-                if chapters and len(chapters) > 0:
-                    logger.warning(
-                        f"CORRUPTION DETECTED: Adventure has {len(chapters)} chapters but missing planned_chapter_types - attempting reconstruction"
-                    )
-
-                    # Try to reconstruct planned_chapter_types by analyzing existing chapters
-                    reconstructed_types = []
-                    for i, chapter in enumerate(chapters):
-                        chapter_number = chapter.get("chapter_number", i + 1)
-                        chapter_content = chapter.get("content", "")
-                        chapter_question = chapter.get("question")
-                        current_type = chapter.get("chapter_type", "story")
-
-                        # Determine correct type based on content analysis
-                        if chapter_number == stored_state.get("story_length", 10):
-                            # Last chapter should be CONCLUSION
-                            correct_type = ChapterType.CONCLUSION
-                            chapter["chapter_type"] = "conclusion"
-                            logger.info(
-                                f"CORRUPTION FIX: Set chapter {chapter_number} to CONCLUSION"
-                            )
-                        elif chapter_question is not None:
-                            # Has a question - should be LESSON
-                            correct_type = ChapterType.LESSON
-                            chapter["chapter_type"] = "lesson"
-                            logger.info(
-                                f"CORRUPTION FIX: Set chapter {chapter_number} to LESSON (has question)"
-                            )
-                        elif (
-                            "reflect" in chapter_content.lower()
-                            or "reflection" in chapter_content.lower()
-                        ):
-                            # Content suggests reflection - should be REFLECT
-                            correct_type = ChapterType.REFLECT
-                            chapter["chapter_type"] = "reflect"
-                            logger.info(
-                                f"CORRUPTION FIX: Set chapter {chapter_number} to REFLECT (reflection content)"
-                            )
-                        else:
-                            # Default to STORY
-                            correct_type = ChapterType.STORY
-                            chapter["chapter_type"] = "story"
-                            if current_type != "story":
-                                logger.info(
-                                    f"CORRUPTION FIX: Set chapter {chapter_number} to STORY"
-                                )
-
-                        reconstructed_types.append(correct_type)
-
-                    # If we can't reconstruct the full sequence properly, regenerate it
-                    story_length = stored_state.get("story_length", 10)
-                    if len(reconstructed_types) < story_length:
-                        logger.warning(
-                            f"CORRUPTION FIX: Could only reconstruct {len(reconstructed_types)}/{story_length} types - regenerating proper distribution"
-                        )
-                        try:
-                            # Use proper chapter distribution instead of defaulting to STORY
-                            available_questions = 3  # Default minimum
-                            proper_types = ChapterManager.determine_chapter_types(
-                                story_length, available_questions
-                            )
-
-                            # Preserve any existing chapter types we successfully identified
-                            for i, existing_type in enumerate(reconstructed_types):
-                                if i < len(proper_types):
-                                    proper_types[i] = existing_type
-
-                            reconstructed_types = proper_types
-                            logger.warning(
-                                f"CORRUPTION FIX: Used proper chapter distribution: {[ct.value for ct in reconstructed_types]}"
-                            )
-                        except ValueError as error:
-                            logger.error(
-                                f"CORRUPTION FIX: Failed to generate proper types: {error}"
-                            )
-                            # Fallback: extend with minimal valid sequence
-                            while len(reconstructed_types) < story_length:
-                                if len(reconstructed_types) == story_length - 1:
-                                    reconstructed_types.append(ChapterType.CONCLUSION)
-                                else:
-                                    reconstructed_types.append(ChapterType.STORY)
-
-                    stored_state["planned_chapter_types"] = reconstructed_types
-                    logger.warning(
-                        f"CORRUPTION FIX: Reconstructed planned_chapter_types from {len(chapters)} existing chapters"
-                    )
-                    logger.info(
-                        f"CORRUPTION FIX: Reconstructed sequence: {[ct.value for ct in reconstructed_types]}"
-                    )
-                else:
-                    # Use ChapterType enum values for default sequence (no existing chapters)
-                    stored_state["planned_chapter_types"] = [
-                        ChapterType.STORY,
-                        ChapterType.LESSON,
-                        ChapterType.STORY,
-                        ChapterType.LESSON,
-                        ChapterType.REFLECT,
-                        ChapterType.STORY,
-                        ChapterType.LESSON,
-                        ChapterType.STORY,
-                        ChapterType.LESSON,
-                        ChapterType.CONCLUSION,
-                    ]
-                    logger.warning(
-                        "Missing planned_chapter_types, using default sequence"
-                    )
-            else:
-                # Convert existing planned_chapter_types to ChapterType enum
-                planned_chapter_types = []
-                for chapter_type in stored_state["planned_chapter_types"]:
-                    if isinstance(chapter_type, str):
-                        # Convert string to ChapterType enum
-                        chapter_type_str = chapter_type.lower()
-                        mapped_type = _CHAPTER_TYPE_BY_VALUE.get(chapter_type_str)
-                        if mapped_type is None:
-                            logger.warning(
-                                f"Unrecognized planned chapter type: {chapter_type_str}, using STORY"
-                            )
-                            mapped_type = ChapterType.STORY
-                        planned_chapter_types.append(mapped_type)
-                    else:
-                        # Keep as is if already a ChapterType enum
-                        planned_chapter_types.append(chapter_type)
-
-                stored_state["planned_chapter_types"] = planned_chapter_types
-                logger.info("Converted planned_chapter_types to ChapterType enums")
+            stored_state["planned_chapter_types"] = ChapterManager.recover_chapter_plan(
+                story_length, [chapter["chapter_type"] for chapter in chapters], saved_plan
+            )
 
             if "metadata" not in stored_state:
                 stored_state["metadata"] = {}
@@ -724,7 +528,7 @@ class AdventureStateManager:
             valid_state = {
                 "current_chapter_id": stored_state.get("current_chapter_id", ""),
                 "chapters": chapters,
-                "story_length": stored_state["story_length"],
+                "story_length": story_length,
                 "selected_narrative_elements": narrative_elements,
                 "selected_sensory_details": sensory_details,
                 "selected_theme": stored_state["selected_theme"],

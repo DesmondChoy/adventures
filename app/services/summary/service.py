@@ -10,7 +10,11 @@ from pydantic import ValidationError
 
 from app.models.story import AdventureState, ChapterType, LessonResponse
 from app.services.adventure_state_manager import AdventureStateManager
-from app.services.state_storage_service import StateStorageService, has_final_chapter
+from app.services.state_storage_service import (
+    StateStorageService,
+    has_final_chapter,
+    restore_adventure_context,
+)
 from app.services.summary.chapter_processor import ChapterProcessor
 from app.services.summary.dto import AdventureSummaryDTO
 from app.services.summary.exceptions import (
@@ -77,6 +81,7 @@ class SummaryService:
             )
         metadata = data.get("metadata")
         data["metadata"] = dict(metadata) if isinstance(metadata, dict) else {}
+        restore_adventure_context(data["metadata"], record)
         # Simulation exports use a top-level field that AdventureState does not store.
         if isinstance(data.get("simulation_metadata"), dict):
             data["metadata"]["simulation_metadata"] = data["simulation_metadata"]
@@ -102,10 +107,6 @@ class SummaryService:
                         chapter["response"] = None
             chapters.append(chapter)
         data["chapters"] = chapters
-        if not data.get("planned_chapter_types"):
-            data["planned_chapter_types"] = [
-                ch.get("chapter_type", "story") for ch in chapters
-            ]
 
         state = await AdventureStateManager().reconstruct_state_from_storage(data)
         if state is None:

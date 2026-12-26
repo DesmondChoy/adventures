@@ -335,6 +335,21 @@ concurrent-connection limit per client IP.
 To continue an existing adventure, connect with `resume_adventure_id` and
 send choices over the WebSocket. The server saves the resulting progress.
 
+Resume uses the story world and lesson topic from the saved row, then the
+saved metadata, then the browser if both are missing. New adventures also
+store the lesson topic in metadata.
+
+When a plan is missing or incomplete, the server keeps the recorded chapter
+types and answers and finds a valid continuation. A saved start can resume
+at Chapter 1. A completed legacy story keeps its original chapters, with any
+summary outside the story length.
+
+If the recorded history has no valid continuation or the final story slot
+lacks a recorded conclusion, the server sends `resume_failed` and closes the
+socket. The player can return home to check the save. Resume leaves the
+original record intact. A retired checkpoint cannot be reopened to reveal
+a summary.
+
 A saved chapter starts with `chapter_update` carrying `replay: true`. The reader
 clears previous text and choices even when the chapter number is unchanged.
 Only the conclusion can generate a new illustration during replay. A progress

@@ -4,6 +4,7 @@ import logging
 import math
 import json
 from datetime import datetime
+from itertools import product
 from app.models.story import ChapterType, AdventureState, ChapterData, ChapterContent
 from app.data.story_loader import StoryLoader
 from app.services.llm.factory import LLMServiceFactory
@@ -358,93 +359,94 @@ class ChapterManager:
         return chapter_types
 
     @staticmethod
-    def check_chapter_sequence(chapter_types: List[ChapterType]) -> bool:
-        """Validate that the chapter sequence follows the required rules.
-
-        Priority Rules:
-        1. No consecutive LESSON chapters (highest priority)
-        2. At least 1 REFLECT chapter in every scenario (required)
-        3. Every LESSON assumes at least 3 questions available
-        4. Accept 25% of scenarios where there are two LESSON chapters (optimization tradeoff)
-
-        Additional Rules:
-        - Chapters 1 and 9 are STORY
-        - Chapter 10 is CONCLUSION
-        - REFLECT chapters must be preceded by LESSON and followed by STORY
-        - At least 2 LESSON chapters
-
-        Args:
-            chapter_types: List of ChapterType values to validate
-
-        Returns:
-            True if the sequence is valid, False otherwise
-        """
-        # Convert ChapterType enum to strings for easier validation
-        seq = [ct.value.upper() for ct in chapter_types]
-
-        # Priority Rule 1: Check no consecutive LESSONs (highest priority)
-        for i in range(len(seq) - 1):
-            if seq[i] == "LESSON" and seq[i + 1] == "LESSON":
-                logger.warning(
-                    "Consecutive LESSON check failed (highest priority rule)",
-                    extra={"position": i + 1},
-                )
+    def check_chapter_sequence(chapter_types: list[ChapterType]) -> bool:
+        """Validate a ten-chapter plan, optionally followed by a summary."""
+        story, lesson, reflect = (
+            ChapterType.STORY,
+            ChapterType.LESSON,
+            ChapterType.REFLECT,
+        )
+        plan = chapter_types[:10]
+        if len(plan) != 10 or chapter_types[10:] not in ([], [ChapterType.SUMMARY]):
+            return False
+        if plan[0] != story or plan[8:] != [story, ChapterType.CONCLUSION]:
+            return False
+        if plan.count(lesson) < 2 or reflect not in plan:
+            return False
+        for i in range(1, 8):
+            if plan[i] not in (story, lesson, reflect):
                 return False
-
-        # Priority Rule 2: Check at least one REFLECT chapter (required)
-        if "REFLECT" not in seq:
-            logger.warning("No REFLECT chapter found (required rule)")
-            return False
-
-        # Check fixed positions
-        if seq[0] != "STORY" or seq[8] != "STORY" or seq[9] != "CONCLUSION":
-            logger.warning(
-                "Fixed position check failed",
-                extra={
-                    "chapter_1": seq[0],
-                    "chapter_9": seq[8],
-                    "chapter_10": seq[9],
-                },
-            )
-            return False
-
-        # SUMMARY chapters can only appear after CONCLUSION
-        for i, chapter_type in enumerate(seq):
-            if chapter_type == "SUMMARY" and (i == 0 or seq[i - 1] != "CONCLUSION"):
-                logger.warning(
-                    "SUMMARY chapter placement check failed - must follow CONCLUSION",
-                    extra={
-                        "position": i + 1,
-                        "before": seq[i - 1] if i > 0 else "None",
-                    },
-                )
+            if plan[i] == lesson and plan[i - 1] == lesson:
                 return False
-
-        # Check REFLECT placement: LESSON before, STORY after
-        for i in range(1, len(seq) - 1):
-            if seq[i] == "REFLECT":
-                if seq[i - 1] != "LESSON" or seq[i + 1] != "STORY":
-                    logger.warning(
-                        "REFLECT placement check failed",
-                        extra={
-                            "position": i + 1,
-                            "before": seq[i - 1],
-                            "after": seq[i + 1],
-                        },
-                    )
-                    return False
-
-        # Count LESSONs (expect 3, but accept 2 or 3)
-        # Priority Rule 4: Accept 25% of scenarios where there are two LESSON chapters
-        num_lessons = seq.count("LESSON")
-        if num_lessons < 2:
-            logger.warning(
-                "Insufficient LESSON chapters",
-                extra={"lesson_count": num_lessons},
-            )
-            return False
-
+            if plan[i] == reflect and (plan[i - 1] != lesson or plan[i + 1] != story):
+                return False
         return True
+
+    @staticmethod
+    def recover_chapter_plan(
+        story_length: int,
+        recorded_types: list[ChapterType],
+        saved_plan: list[ChapterType],
+    ) -> list[ChapterType]:
+        """Keep played chapters authoritative and fill only compatible future slots."""
+        if not 1 <= story_length <= 10:
+            raise ValueError("Unsupported saved story length")
+        history = recorded_types[:story_length]
+        if (
+            ChapterType.CONCLUSION in history[: story_length - 1]
+            or ChapterType.SUMMARY in history
+            or recorded_types[story_length:] not in ([], [ChapterType.SUMMARY])
+            or (len(history) == story_length and history[-1] != ChapterType.CONCLUSION)
+        ):
+            raise ValueError("Saved chapters do not end with a valid conclusion")
+
+        # Completed legacy stories need no continuation, even if their lesson
+        # placements predate the current rules. A summary is outside the plan.
+        if len(history) == story_length:
+            return history
+
+        plan = saved_plan[:story_length]
+        if plan[: len(history)] != history:
+            plan = history
+        if story_length < 10:
+            # Short fixtures have no fixed lesson or reflection positions.
+            prefix = plan[: story_length - 1]
+            if ChapterType.CONCLUSION in prefix or ChapterType.SUMMARY in prefix:
+                prefix = history
+            return (
+                prefix
+                + [ChapterType.STORY] * (story_length - 1 - len(prefix))
+                + [ChapterType.CONCLUSION]
+            )
+
+        if ChapterManager.check_chapter_sequence(plan):
+            return plan
+
+        # Only chapters 2 through 8 vary (at most 3**7 combinations).
+        # Prefer surviving plans, then the current three-lesson distribution.
+        story, lesson, reflect = (
+            ChapterType.STORY,
+            ChapterType.LESSON,
+            ChapterType.REFLECT,
+        )
+        candidates = []
+        for middle in product((story, lesson, reflect), repeat=7):
+            candidate = [story, *middle, story, ChapterType.CONCLUSION]
+            if candidate[: len(history)] != history:
+                continue
+            if ChapterManager.check_chapter_sequence(candidate):
+                candidates.append(candidate)
+        if not candidates:
+            raise ValueError("No valid chapter plan continues the saved chapters")
+
+        return max(
+            candidates,
+            key=lambda candidate: (
+                candidate[: len(plan)] == plan,
+                candidate.count(lesson) == 3,
+                candidate.count(reflect) == 1,
+            ),
+        )
 
     @staticmethod
     def count_available_questions(lesson_topic: str, difficulty: str = None) -> int:
@@ -627,6 +629,7 @@ class ChapterManager:
                 "non_random_elements": selected_elements["non_random_elements"],
                 "initial_plot_twist_guidance": plot_twist_guidance,
                 "story_category": story_category,
+                "lesson_topic": lesson_topic,
                 "initialization_time": datetime.now().isoformat(),
                 "element_consistency": {
                     "theme": selected_elements["selected_theme"],

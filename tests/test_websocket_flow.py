@@ -324,7 +324,7 @@ async def test_explicit_resume_rejects_mismatched_database_owner(
     ]
 
 
-@pytest.mark.parametrize("failure", ["lookup", "load"])
+@pytest.mark.parametrize("failure", ["lookup", "load", "retired"])
 @pytest.mark.parametrize("authenticated", [True, False])
 async def test_failed_resume_read_cannot_start_a_replacement(
     monkeypatch, authenticated, failure
@@ -333,6 +333,11 @@ async def test_failed_resume_read_cannot_start_a_replacement(
     storage.get_active_adventure_id.return_value = "active"
     if failure == "lookup":
         storage.get_active_adventure_id.side_effect = TimeoutError()
+    elif failure == "retired":
+        storage.get_adventure_record.return_value = {
+            "is_complete": True,
+            "state_data": _build_state([]).model_dump(mode="json"),
+        }
     else:
         storage.get_adventure_record.return_value = None
     monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
@@ -1253,3 +1258,67 @@ async def test_malformed_websocket_token_is_rejected_before_external_clients(
     )
     assert websocket.close.await_args.kwargs["code"] == 1008
     assert websocket.json_messages == []
+
+
+@pytest.mark.parametrize("is_complete", [False, True], ids=["unfinished", "abandoned"])
+@pytest.mark.parametrize("choices", [True, False], ids=["three_choices", "empty"])
+async def test_legacy_final_story_cannot_be_replaced_or_revealed(
+    monkeypatch, is_complete, choices
+):
+    from app.services.summary.exceptions import IncompleteAdventureError
+    from app.services.summary.service import SummaryService
+
+    data = json.loads((Path(__file__).parent / "memory_lane/chapter_10.json").read_text())
+    last = data["chapters"][-1]
+    last["chapter_type"] = "story"
+    if choices:
+        last["chapter_content"]["choices"] = data["chapters"][0]["chapter_content"]["choices"]
+        AdventureState.model_validate(data)
+    original = json.dumps(data)
+    owner = uuid4()
+    record = {"user_id": str(owner), "state_data": data, "is_complete": is_complete}
+    storage = AsyncMock()
+    storage.get_adventure_record.return_value = record
+    storage.get_active_adventure_id.return_value = None
+    monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
+    monkeypatch.setattr(websocket_router, "TelemetryService", _TelemetryRecorder)
+    monkeypatch.setattr(
+        websocket_router, "verify_supabase_access_token", AsyncMock(return_value=owner)
+    )
+    socket = _DummyWebSocket()
+    socket.close = AsyncMock()
+    await websocket_router.story_websocket(
+        socket, "unknown", "unknown", None, None, "token", "legacy"
+    )
+
+    assert [m.get("code") for m in socket.json_messages] == ["resume_failed"]
+    socket.close.assert_awaited_once_with(code=1000)
+    storage.get_active_adventure_id.assert_not_awaited()
+    storage.store_state.assert_not_awaited()
+    with pytest.raises(IncompleteAdventureError):
+        await SummaryService.reconstruct_summary_state(record)
+    assert json.dumps(data) == original
+
+
+@pytest.mark.parametrize("ending", ["abandoned", "pending", "missing"])
+async def test_specific_resume_cannot_reopen_retired_or_missing_save(monkeypatch, ending):
+    data = _build_state(_chapters_through_conclusion()).model_dump(mode="json")
+    if ending == "abandoned":
+        data["chapters"].pop()
+    else:
+        data["summary_pending"] = True
+    storage = AsyncMock()
+    storage.get_adventure_record.return_value = (
+        None if ending == "missing" else {"is_complete": True, "state_data": data}
+    )
+    storage.get_active_adventure_id.return_value = None
+    monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
+    monkeypatch.setattr(websocket_router, "TelemetryService", _TelemetryRecorder)
+    monkeypatch.setattr(websocket_router, "stream_chapter_content", AsyncMock())
+    socket = _DummyWebSocket()
+    await websocket_router.story_websocket(
+        socket, "forest", "maps", "guest", None, None, "retired"
+    )
+    assert [m.get("code") for m in socket.json_messages] == ["resume_failed"]
+    storage.get_active_adventure_id.assert_not_awaited()
+    storage.store_state.assert_not_awaited()

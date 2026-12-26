@@ -13,7 +13,11 @@ from app.auth.supabase_auth import (
 )
 from app.models.story import AdventureState, ChapterType
 from app.services.adventure_state_manager import AdventureStateManager
-from app.services.state_storage_service import StateStorageService
+from app.services.state_storage_service import (
+    StateStorageService,
+    has_final_chapter,
+    restore_adventure_context,
+)
 from app.services.telemetry_service import TelemetryService
 from app.services.websocket import (
     process_choice,
@@ -263,65 +267,35 @@ async def story_websocket(
                 adventure_record = await state_storage_service.get_adventure_record(
                     resume_adventure_id
                 )
-                if adventure_record:
+                if not adventure_record:
+                    await _resume_failed(websocket)
+                    return
+                if _validate_adventure_ownership(adventure_record, user_id, resume_adventure_id):
                     stored_state = adventure_record.get("state_data")
-                    if not isinstance(stored_state, dict):
-                        logger.error(
-                            "Adventure record has invalid state_data",
-                            extra={"adventure_id": resume_adventure_id},
+                    # Abandonment and expiry also set is_complete. Replaying a
+                    # retired checkpoint would allow a new final save on reveal.
+                    if not isinstance(stored_state, dict) or (
+                        adventure_record.get("is_complete")
+                        and (
+                            stored_state.get("summary_pending")
+                            or not has_final_chapter(stored_state.get("chapters"))
                         )
-                        stored_state = None
-
-                    current_user_id = connection_data.get("user_id")
-                    can_load = _validate_adventure_ownership(
-                        adventure_record, current_user_id, resume_adventure_id
+                    ):
+                        await _resume_failed(websocket)
+                        return
+                    loaded_state_from_storage = await state_manager.reconstruct_state_from_storage(
+                        stored_state
                     )
-
-                    if not can_load:
-                        connection_data["adventure_id"] = None
-
-                    if can_load:
-                        logger.info(
-                            f"Reconstructing state from storage for specific ID: {resume_adventure_id}"
-                        )
-                        loaded_state_from_storage = (
-                            await state_manager.reconstruct_state_from_storage(
-                                stored_state
-                            )
-                        )
-                        if loaded_state_from_storage:
-                            logger.info(
-                                "Successfully reconstructed state for specific resumption."
-                            )
-                            # Story category and lesson topic might differ from URL if resuming specific ID
-                            # Update them from the loaded state for consistency in subsequent calls
-                            story_category = loaded_state_from_storage.metadata.get(
-                                "story_category", story_category
-                            )
-                            lesson_topic = loaded_state_from_storage.metadata.get(
-                                "lesson_topic", lesson_topic
-                            )
-                            logger.info(
-                                f"Updated story_category to '{story_category}' and lesson_topic to '{lesson_topic}' from resumed state."
-                            )
-                        else:
-                            logger.error(
-                                f"Failed to reconstruct state for specific ID: {resume_adventure_id}. Treating as new."
-                            )
-                            connection_data["adventure_id"] = (
-                                None  # Clear it to allow new adventure creation
-                            )
-                    # If can_load is false, loaded_state_from_storage remains None, will proceed to find/create new.
+                    if not loaded_state_from_storage:
+                        logger.error("Could not restore adventure %s", resume_adventure_id)
+                        await _resume_failed(websocket)
+                        return
                 else:
-                    logger.warning(
-                        f"No state found in storage for specific resume_adventure_id: {resume_adventure_id}. Will try to find active or create new."
-                    )
-                    connection_data["adventure_id"] = None  # Clear it
-            except Exception as e:
-                logger.error(
-                    f"Error loading state for specific resume_adventure_id {resume_adventure_id}: {e}"
-                )
-                connection_data["adventure_id"] = None  # Clear it
+                    connection_data["adventure_id"] = None
+            except Exception:
+                logger.exception("Could not load adventure %s", resume_adventure_id)
+                await _resume_failed(websocket)
+                return
 
         if not loaded_state_from_storage:
             active_adventure_id = None
@@ -349,7 +323,7 @@ async def story_websocket(
                     )
                     stored_state = (
                         adventure_record.get("state_data")
-                        if adventure_record
+                        if adventure_record and not adventure_record.get("is_complete")
                         else None
                     )
                     if stored_state:
@@ -377,12 +351,6 @@ async def story_websocket(
                             logger.info(
                                 "Successfully reconstructed state for active adventure."
                             )
-                            story_category = loaded_state_from_storage.metadata.get(
-                                "story_category", story_category
-                            )
-                            lesson_topic = loaded_state_from_storage.metadata.get(
-                                "lesson_topic", lesson_topic
-                            )
                 except Exception:
                     logger.exception("Could not restore active adventure %s", active_adventure_id)
                 if not loaded_state_from_storage:
@@ -395,9 +363,11 @@ async def story_websocket(
                 )
 
         if loaded_state_from_storage and connection_data["adventure_id"]:
-            loaded_state_from_storage.metadata["adventure_id"] = connection_data[
-                "adventure_id"
-            ]
+            metadata = loaded_state_from_storage.metadata
+            restore_adventure_context(metadata, adventure_record)
+            story_category = metadata.get("story_category") or story_category
+            lesson_topic = metadata.get("lesson_topic") or lesson_topic
+            metadata["adventure_id"] = connection_data["adventure_id"]
             display_chapter_number = get_display_chapter_number(
                 loaded_state_from_storage
             )

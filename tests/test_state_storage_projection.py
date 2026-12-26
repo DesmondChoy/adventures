@@ -220,3 +220,32 @@ async def test_abandon_at_conclusion_does_not_unlock_memory_lane(monkeypatch):
                 explicit_is_complete=True,
             )
             assert client.get(url).status_code == 200
+
+
+async def test_legacy_summary_restores_topic_from_adventure_columns():
+    row = {
+        "id": ADVENTURE_ID,
+        "user_id": str(USER_ID),
+        "client_uuid": None,
+        "is_complete": True,
+        "story_category": "clockwork_sky_city",
+        "lesson_topic": "Astronomy",
+        "state_data": {
+            "story_length": 1,
+            "chapters": [
+                {"chapter_number": 1, "chapter_type": "conclusion", "content": "End"}
+            ],
+        },
+    }
+
+    def handle(request):
+        fields = request.url.params["select"].split(",")
+        return httpx.Response(200, json=[{field: row[field] for field in fields}])
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        record = await storage_for(client).get_adventure_record(ADVENTURE_ID)
+    original = deepcopy(record)
+    state = await SummaryService.reconstruct_summary_state(record)
+    assert state.metadata["lesson_topic"] == "Astronomy"
+    assert state.metadata["story_category"] == "clockwork_sky_city"
+    assert record == original
