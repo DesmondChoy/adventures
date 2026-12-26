@@ -1470,14 +1470,15 @@ async def process_story_response(
                 f"Added agency to character_visuals: {refined_name} - {visual_details}"
             )
 
-        # Lock a dedicated protagonist+agency portrait for ch>=2 multimodal refs.
+        # Lock a dedicated protagonist+agency portrait in the background so it
+        # overlaps with Chapter 2 text generation instead of blocking it.
         # Fail soft: story continues text-only if Gemini sheet gen fails.
         try:
-            from app.services.character_sheet import ensure_character_sheet
+            from app.services.character_sheet import start_character_sheet_task
 
-            await ensure_character_sheet(state)
+            start_character_sheet_task(state)
         except Exception as sheet_exc:
-            logger.error(f"ensure_character_sheet failed after agency lock: {sheet_exc}")
+            logger.error(f"start_character_sheet_task failed after agency lock: {sheet_exc}")
 
         logger.debug(f"Stored agency choice from Chapter 1: {choice_text}")
         logger.debug(f"Enhanced choice text with visuals: {enhanced_choice_text}")

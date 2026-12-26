@@ -17,8 +17,36 @@ from app.models.story import (
 
 from app.services.adventure_state_manager import AdventureStateManager
 from .content_generator import clean_chapter_content
-from .image_generator import start_image_generation_tasks, process_image_tasks
+from .image_generator import (
+    cancel_pending_image_tasks,
+    process_image_tasks,
+    start_image_generation_tasks,
+)
 from app.services.telemetry_service import TelemetryService
+
+
+async def _send_text_locked(
+    websocket: WebSocket,
+    text: str,
+    send_lock: Optional[asyncio.Lock] = None,
+) -> None:
+    if send_lock is not None:
+        async with send_lock:
+            await websocket.send_text(text)
+    else:
+        await websocket.send_text(text)
+
+
+async def _send_json_locked(
+    websocket: WebSocket,
+    payload: Dict[str, Any],
+    send_lock: Optional[asyncio.Lock] = None,
+) -> None:
+    if send_lock is not None:
+        async with send_lock:
+            await websocket.send_json(payload)
+    else:
+        await websocket.send_json(payload)
 
 def get_display_chapter_number(state: AdventureState) -> int:
     """Get chapter number for UI display (completed chapters)"""
@@ -315,6 +343,9 @@ async def stream_chapter_content(
             )
             image_tasks = []
 
+    ws_send_lock = asyncio.Lock()
+    image_delivery_task: Optional[asyncio.Task] = None
+
     # Send complete chapter data BEFORE streaming to update chapter number immediately
     await send_chapter_data(
         content_to_stream,
@@ -326,30 +357,64 @@ async def stream_chapter_content(
         websocket,
     )
 
-    # Stream chapter content
-    await stream_text_content(content_to_stream, websocket)
-    
-    # Execute deferred summary tasks after streaming completes (Phase 1 streaming fix)
-    await execute_deferred_task_factories(state)
+    # For ch>=2 hero illustrations, deliver chapter_image_update as soon as Gemini
+    # completes (even mid-stream) instead of waiting behind word-by-word streaming.
+    if not is_resumption and current_chapter_number_to_send >= 2 and image_tasks:
+        image_delivery_task = asyncio.create_task(
+            process_image_tasks(
+                image_tasks,
+                current_chapter_number_to_send,
+                websocket,
+                send_lock=ws_send_lock,
+            )
+        )
 
-    # Also send choices separately for backward compatibility
-    await websocket.send_json(
-        {
-            "type": "choices",
-            "choices": [
-                {"text": choice.text, "id": str(choice.next_chapter)}
-                for choice in final_chapter_content_pydantic.choices
-            ],
-        }
-    )
+    try:
+        # Stream chapter content
+        await stream_text_content(
+            content_to_stream,
+            websocket,
+            send_lock=ws_send_lock if image_delivery_task is not None else None,
+        )
 
-    # Hide loader after streaming content, but before waiting for image tasks
-    await websocket.send_json({"type": "hide_loader"})
+        # Execute deferred summary tasks after streaming completes (Phase 1 streaming fix)
+        await execute_deferred_task_factories(state)
+
+        # Also send choices separately for backward compatibility
+        await _send_json_locked(
+            websocket,
+            {
+                "type": "choices",
+                "choices": [
+                    {"text": choice.text, "id": str(choice.next_chapter)}
+                    for choice in final_chapter_content_pydantic.choices
+                ],
+            },
+            send_lock=ws_send_lock if image_delivery_task is not None else None,
+        )
+
+        # Hide loader after streaming content, but before waiting for image tasks
+        await _send_json_locked(
+            websocket,
+            {"type": "hide_loader"},
+            send_lock=ws_send_lock if image_delivery_task is not None else None,
+        )
+    except Exception:
+        if image_delivery_task is not None and not image_delivery_task.done():
+            image_delivery_task.cancel()
+        if image_tasks:
+            cancel_pending_image_tasks(image_tasks)
+        raise
 
     # If we have image tasks (only if not is_resumption), wait for them to complete and send updates
     if not is_resumption:
         try:
-            if image_tasks:
+            if image_delivery_task is not None:
+                await image_delivery_task
+                logger.info(
+                    f"Processed image tasks for chapter {current_chapter_number_to_send}"
+                )
+            elif image_tasks:
                 await process_image_tasks(
                     image_tasks, current_chapter_number_to_send, websocket
                 )
@@ -591,7 +656,12 @@ async def stream_conclusion_content(content: str, websocket: WebSocket) -> None:
         await asyncio.sleep(PARAGRAPH_DELAY)
 
 
-async def stream_text_content(content: str, websocket: WebSocket) -> None:
+async def stream_text_content(
+    content: str,
+    websocket: WebSocket,
+    *,
+    send_lock: Optional[asyncio.Lock] = None,
+) -> None:
     """Stream chapter content word by word to the client."""
     paragraphs = [p.strip() for p in content.split("\n\n") if p.strip()]
 
@@ -616,25 +686,25 @@ async def stream_text_content(content: str, websocket: WebSocket) -> None:
                 first_word = words[0]
 
                 # Send the first word with its quotation mark intact
-                await websocket.send_text(first_word + " ")
+                await _send_text_locked(websocket, first_word + " ", send_lock)
                 await asyncio.sleep(WORD_DELAY)
 
                 # Then stream the rest of the words normally
                 for word in words[1:]:
-                    await websocket.send_text(word + " ")
+                    await _send_text_locked(websocket, word + " ", send_lock)
                     await asyncio.sleep(WORD_DELAY)
             else:
                 # Fallback if splitting doesn't work as expected
-                await websocket.send_text(paragraph)
+                await _send_text_locked(websocket, paragraph, send_lock)
                 await asyncio.sleep(PARAGRAPH_DELAY)
         else:
             # For non-dialogue paragraphs, stream normally word by word
             words = paragraph.split()
             for word in words:
-                await websocket.send_text(word + " ")
+                await _send_text_locked(websocket, word + " ", send_lock)
                 await asyncio.sleep(WORD_DELAY)
 
-        await websocket.send_text("\n\n")
+        await _send_text_locked(websocket, "\n\n", send_lock)
         await asyncio.sleep(PARAGRAPH_DELAY)
 
 
@@ -713,60 +783,111 @@ async def stream_chapter_with_live_generation(
     content_to_stream = chapter_content.content
 
     # Start image generation BEFORE streaming so Gemini overlaps with text/choices.
-    # Starting after choices left an ~11–15s window where a fast click advanced
-    # minExpectedImageChapter and the late chapter_image_update was rejected.
-    # Skip for CONCLUSION — send_story_complete() handles that image path.
+    # For CONCLUSION chapters, start generation now and hand off the running tasks
+    # to send_story_complete() so the client receives the image after story_complete.
     image_tasks = []
-    if chapter_type != ChapterType.CONCLUSION:
-        try:
-            from .image_generator import start_image_generation_tasks
+    try:
+        from .image_generator import start_image_generation_tasks
 
-            image_tasks = await start_image_generation_tasks(
+        image_tasks = await start_image_generation_tasks(
+            current_chapter_number,
+            chapter_type,
+            chapter_content,
+            state,
+        )
+        logger.info(
+            f"Started {len(image_tasks)} image generation tasks for chapter {current_chapter_number}"
+        )
+    except Exception as e:
+        logger.error(
+            f"Error starting image generation tasks: {str(e)}", exc_info=True
+        )
+        image_tasks = []
+
+    if chapter_type == ChapterType.CONCLUSION:
+        state._pending_conclusion_image_tasks = list(image_tasks)
+
+    ws_send_lock = asyncio.Lock()
+    image_delivery_task: Optional[asyncio.Task] = None
+    if (
+        chapter_type != ChapterType.CONCLUSION
+        and current_chapter_number >= 2
+        and image_tasks
+    ):
+        from .image_generator import process_image_tasks
+
+        image_delivery_task = asyncio.create_task(
+            process_image_tasks(
+                image_tasks,
                 current_chapter_number,
-                chapter_type,
-                chapter_content,
-                state,
+                websocket,
+                send_lock=ws_send_lock,
             )
-            logger.info(
-                f"Started {len(image_tasks)} image generation tasks for chapter {current_chapter_number}"
-            )
-        except Exception as e:
-            logger.error(
-                f"Error starting image generation tasks: {str(e)}", exc_info=True
-            )
-            image_tasks = []
-    else:
-        logger.info(f"[PERFORMANCE] Skipping image generation for CONCLUSION chapter - will be handled by send_story_complete()")
+        )
 
-    # Stream validated content to the client
-    await stream_text_content(content_to_stream, websocket)
-    
-    # Execute deferred summary tasks after streaming completes
-    await execute_deferred_task_factories(state)
-    
-    # Replace the displayed content with the validated text (ensures exact match)
-    await websocket.send_json({
-        "type": "replace_content",
-        "content": content_to_stream
-    })
-    
-    # Send choices as separate message after streaming
-    # Skip sending empty choices for CONCLUSION chapters - send_story_complete() will handle
-    # showing the Memory Lane button instead
-    if chapter_content.choices:
-        await websocket.send_json({
-            "type": "choices",
-            "choices": [{"text": choice.text, "id": str(choice.next_chapter)} for choice in chapter_content.choices]
-        })
+    try:
+        # Stream validated content to the client
+        await stream_text_content(
+            content_to_stream,
+            websocket,
+            send_lock=ws_send_lock if image_delivery_task is not None else None,
+        )
 
-    # Await image tasks that were started before streaming (non-CONCLUSION only)
+        # Execute deferred summary tasks after streaming completes
+        await execute_deferred_task_factories(state)
+
+        # Replace the displayed content with the validated text (ensures exact match)
+        await _send_json_locked(
+            websocket,
+            {
+                "type": "replace_content",
+                "content": content_to_stream,
+            },
+            send_lock=ws_send_lock if image_delivery_task is not None else None,
+        )
+
+        # Send choices as separate message after streaming
+        # Skip sending empty choices for CONCLUSION chapters - send_story_complete() will handle
+        # showing the Memory Lane button instead
+        if chapter_content.choices:
+            await _send_json_locked(
+                websocket,
+                {
+                    "type": "choices",
+                    "choices": [
+                        {"text": choice.text, "id": str(choice.next_chapter)}
+                        for choice in chapter_content.choices
+                    ],
+                },
+                send_lock=ws_send_lock if image_delivery_task is not None else None,
+            )
+    except Exception:
+        if image_delivery_task is not None and not image_delivery_task.done():
+            image_delivery_task.cancel()
+        if chapter_type == ChapterType.CONCLUSION:
+            state._pending_conclusion_image_tasks = []
+        if image_tasks:
+            cancel_pending_image_tasks(image_tasks)
+        raise
+
+    # Await image tasks that were started before streaming (non-CONCLUSION only;
+    # CONCLUSION tasks are delivered by send_story_complete()).
     if chapter_type != ChapterType.CONCLUSION:
         try:
-            from .image_generator import process_image_tasks
+            if image_delivery_task is not None:
+                await image_delivery_task
+                logger.info(
+                    f"[PERFORMANCE] Image generation completed for chapter {current_chapter_number}"
+                )
+            elif image_tasks:
+                from .image_generator import process_image_tasks
 
-            if image_tasks:
-                await process_image_tasks(image_tasks, current_chapter_number, websocket)
-                logger.info(f"[PERFORMANCE] Image generation completed for chapter {current_chapter_number}")
+                await process_image_tasks(
+                    image_tasks, current_chapter_number, websocket
+                )
+                logger.info(
+                    f"[PERFORMANCE] Image generation completed for chapter {current_chapter_number}"
+                )
 
         except Exception as e:
             logger.error(

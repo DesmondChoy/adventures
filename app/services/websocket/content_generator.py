@@ -205,7 +205,11 @@ async def generate_chapter_content_with_retries(
                     )
                 story_choices = []
 
-            return ChapterContent(content=cleaned_content, choices=story_choices)
+            return ChapterContent(
+                content=cleaned_content,
+                choices=story_choices,
+                image_scene=generated.image_scene,
+            )
         except (AuthenticationError, PermissionDeniedError):
             logger.exception(
                 "OpenAI credentials cannot generate story content; aborting without retry"

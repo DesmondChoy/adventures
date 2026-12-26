@@ -13,6 +13,8 @@ from app.models.story import AdventureState, ChapterType
 from app.services.llm.base import BaseLLMService
 from app.services.llm.chapter_output import (
     GeneratedChapter,
+    IllustratedNarrativeChapterResponse,
+    IllustratedStoryChapterResponse,
     NarrativeChapterResponse,
     StoryChapterResponse,
 )
@@ -254,11 +256,19 @@ class OpenAIService(BaseLLMService):
         chapter_type = state.planned_chapter_types[state.current_chapter_number - 1]
         if not isinstance(chapter_type, ChapterType):
             chapter_type = ChapterType(chapter_type)
-        response_format = (
-            StoryChapterResponse
-            if chapter_type in (ChapterType.STORY, ChapterType.REFLECT)
-            else NarrativeChapterResponse
-        )
+        include_image_scene = state.current_chapter_number >= 2
+        if chapter_type in (ChapterType.STORY, ChapterType.REFLECT):
+            response_format = (
+                IllustratedStoryChapterResponse
+                if include_image_scene
+                else StoryChapterResponse
+            )
+        else:
+            response_format = (
+                IllustratedNarrativeChapterResponse
+                if include_image_scene
+                else NarrativeChapterResponse
+            )
 
         request: Dict[str, Any] = {
             "model": self.model,
@@ -309,13 +319,18 @@ class OpenAIService(BaseLLMService):
                     refusal or "OpenAI structured response could not be parsed"
                 )
 
+            image_scene = getattr(parsed, "image_scene", None)
             if isinstance(parsed, StoryChapterResponse):
                 result = GeneratedChapter(
                     content=parsed.content,
                     choices=tuple(parsed.choices),
+                    image_scene=image_scene,
                 )
             else:
-                result = GeneratedChapter(content=parsed.content)
+                result = GeneratedChapter(
+                    content=parsed.content,
+                    image_scene=image_scene,
+                )
         except asyncio.CancelledError:
             logger.warning(
                 "OpenAI structured chapter cancelled",

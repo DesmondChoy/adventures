@@ -8,6 +8,7 @@ from starlette.websockets import WebSocketDisconnect
 from app.models.story import AdventureState, ChapterContent, ChapterType
 from app.services.chapter_manager import ChapterManager
 from app.services.character_sheet import (
+    await_character_sheet,
     build_chapter_prompt_with_sheet,
     ensure_character_sheet,
     get_character_sheet,
@@ -365,16 +366,36 @@ async def generate_chapter_image(
             # Get character visuals if available
             character_visuals = getattr(state, "character_visuals", {})
 
-            # Generate a description of the most visually striking moment
-            image_scene = await chapter_manager.generate_image_scene(
-                current_content,
-                character_visuals,
-                context={
-                    "adventure_id": state.metadata.get("adventure_id"),
-                    "chapter_number": current_chapter_number,
-                    "chapter_type": llm_context.get("chapter_type"),
-                },
-            )
+            # Prefer inline image_scene emitted during structured chapter generation
+            # to eliminate the separate sequential LLM round-trip.
+            inline_image_scene = None
+            if chapter_content is not None and getattr(
+                chapter_content, "image_scene", None
+            ):
+                inline_image_scene = chapter_content.image_scene.strip()
+            elif (
+                state_chapter is not None
+                and getattr(state_chapter.chapter_content, "image_scene", None)
+            ):
+                inline_image_scene = state_chapter.chapter_content.image_scene.strip()
+
+            if inline_image_scene and len(inline_image_scene) >= 5:
+                image_scene = inline_image_scene
+                logger.info(
+                    "Using inline image_scene for chapter %s (skipping generate_image_scene LLM call)",
+                    current_chapter_number,
+                )
+            else:
+                # Fallback: generate a description of the most visually striking moment
+                image_scene = await chapter_manager.generate_image_scene(
+                    current_content,
+                    character_visuals,
+                    context={
+                        "adventure_id": state.metadata.get("adventure_id"),
+                        "chapter_number": current_chapter_number,
+                        "chapter_type": llm_context.get("chapter_type"),
+                    },
+                )
             logger.info(f"\n=== IMAGE SCENE FOR CHAPTER {current_chapter_number} ===")
             logger.debug(image_scene)
             logger.info("=======================================\n")
@@ -445,11 +466,9 @@ async def generate_chapter_image(
             # Prefer locked character-sheet reference for ch>=2; skip synthesis LLM.
             reference_image = None
             if current_chapter_number >= 2:
-                sheet = get_character_sheet(state)
-                if sheet is None:
-                    sheet = await ensure_character_sheet(
-                        state, image_service=image_service
-                    )
+                sheet = await await_character_sheet(
+                    state, image_service=image_service
+                )
                 if sheet is not None:
                     reference_image = sheet.to_reference_image()
 
@@ -556,12 +575,26 @@ async def generate_chapter_image(
     return image_tasks
 
 
+async def _send_json_safe(
+    websocket: Any,
+    payload: Dict[str, Any],
+    send_lock: Optional[asyncio.Lock] = None,
+) -> None:
+    if send_lock is not None:
+        async with send_lock:
+            await websocket.send_json(payload)
+    else:
+        await websocket.send_json(payload)
+
+
 async def process_image_tasks(
     image_tasks: List[Tuple[Any, asyncio.Task]],
     current_chapter_number: int,
     websocket: Any,
+    *,
+    send_lock: Optional[asyncio.Lock] = None,
 ) -> None:
-    """Process completed image generation tasks."""
+    """Process completed image generation tasks in completion order."""
     if not image_tasks:
         logger.warning(
             f"No image tasks to process for chapter {current_chapter_number}"
@@ -572,71 +605,103 @@ async def process_image_tasks(
         f"Chapter {current_chapter_number}: Waiting for {len(image_tasks)} image generation tasks to complete"
     )
 
-    # Set a timeout for all image tasks
-    timeout_seconds = 30  # Adjust this value as needed
+    timeout_seconds = 30
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    pending: Dict[asyncio.Task, Any] = {
+        task: identifier for identifier, task in image_tasks
+    }
 
-    for identifier, task in image_tasks:
-        try:
-            # Use wait_for with timeout to prevent hanging indefinitely
-            try:
-                image_data = await asyncio.wait_for(task, timeout=timeout_seconds)
-            except asyncio.TimeoutError:
+    while pending:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            for task, identifier in list(pending.items()):
                 logger.error(
                     f"Image generation for {identifier} timed out after {timeout_seconds} seconds"
                 )
-                continue
-
-            if not image_data:
-                logger.warning(f"No image data generated for {identifier}")
-                continue
-
-            # For Chapter 1 agency choices
-            if isinstance(identifier, int):
-                # Send image update for this choice
-                await websocket.send_json(
-                    {
-                        "type": "choice_image_update",
-                        "choice_index": identifier,
-                        "image_data": image_data,
-                    }
-                )
-                logger.info(f"Sent image update for choice {identifier + 1}")
-
-            # For chapter images (chapters after the first)
-            elif identifier == "chapter":
-                # Send image update for the chapter
-                await websocket.send_json(
-                    {
-                        "type": "chapter_image_update",
-                        "chapter_number": current_chapter_number,
-                        "image_data": image_data,
-                    }
-                )
-                logger.info(f"Sent image update for chapter {current_chapter_number}")
-
-        except WebSocketDisconnect:
-            logger.info(
-                "WebSocket disconnected before image update could be sent; "
-                f"skipping remaining image updates for chapter {current_chapter_number}"
-            )
-            cancel_pending_image_tasks(image_tasks)
+                if not task.done():
+                    task.cancel()
             break
-        except RuntimeError as e:
-            if 'Cannot call "send" once a close message has been sent' in str(e):
+
+        done, _ = await asyncio.wait(
+            pending.keys(),
+            timeout=remaining,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            for task, identifier in list(pending.items()):
+                logger.error(
+                    f"Image generation for {identifier} timed out after {timeout_seconds} seconds"
+                )
+                if not task.done():
+                    task.cancel()
+            break
+
+        disconnected = False
+        for task in done:
+            identifier = pending.pop(task)
+            try:
+                try:
+                    image_data = task.result()
+                except asyncio.CancelledError:
+                    logger.info(
+                        f"Image generation task for {identifier} was cancelled"
+                    )
+                    continue
+
+                if not image_data:
+                    logger.warning(f"No image data generated for {identifier}")
+                    continue
+
+                if isinstance(identifier, int):
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "choice_image_update",
+                            "choice_index": identifier,
+                            "image_data": image_data,
+                        },
+                        send_lock=send_lock,
+                    )
+                    logger.info(f"Sent image update for choice {identifier + 1}")
+                elif identifier == "chapter":
+                    await _send_json_safe(
+                        websocket,
+                        {
+                            "type": "chapter_image_update",
+                            "chapter_number": current_chapter_number,
+                            "image_data": image_data,
+                        },
+                        send_lock=send_lock,
+                    )
+                    logger.info(f"Sent image update for chapter {current_chapter_number}")
+
+            except WebSocketDisconnect:
                 logger.info(
-                    "WebSocket was already closed before image update could be sent; "
+                    "WebSocket disconnected before image update could be sent; "
                     f"skipping remaining image updates for chapter {current_chapter_number}"
                 )
                 cancel_pending_image_tasks(image_tasks)
+                disconnected = True
                 break
-            logger.error(f"Error processing image task for {identifier}: {str(e)}")
-            # Log the stack trace for debugging
-            import traceback
+            except RuntimeError as e:
+                if 'Cannot call "send" once a close message has been sent' in str(e):
+                    logger.info(
+                        "WebSocket was already closed before image update could be sent; "
+                        f"skipping remaining image updates for chapter {current_chapter_number}"
+                    )
+                    cancel_pending_image_tasks(image_tasks)
+                    disconnected = True
+                    break
+                logger.error(f"Error processing image task for {identifier}: {str(e)}")
+                import traceback
 
-            logger.error(f"Traceback: {traceback.format_exc()}")
-        except Exception as e:
-            logger.error(f"Error processing image task for {identifier}: {str(e)}")
-            # Log the stack trace for debugging
-            import traceback
+                logger.error(f"Traceback: {traceback.format_exc()}")
+            except Exception as e:
+                logger.error(f"Error processing image task for {identifier}: {str(e)}")
+                import traceback
 
-            logger.error(f"Traceback: {traceback.format_exc()}")
+                logger.error(f"Traceback: {traceback.format_exc()}")
+
+        if disconnected:
+            break

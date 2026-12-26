@@ -6,6 +6,7 @@ schema migration. Parsed at this boundary before Gemini sees any bytes.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from dataclasses import dataclass
@@ -244,3 +245,59 @@ async def ensure_character_sheet(
         },
     )
     return sheet
+
+
+def start_character_sheet_task(
+    state: Any,
+    *,
+    image_service: Any = None,
+) -> Optional[asyncio.Task]:
+    """Start character-sheet generation in the background without blocking chapter gen."""
+    if get_character_sheet(state) is not None:
+        return None
+
+    existing_task = getattr(state, "_character_sheet_task", None)
+    if existing_task is not None and not existing_task.done():
+        return existing_task
+
+    task = asyncio.create_task(
+        ensure_character_sheet(state, image_service=image_service)
+    )
+    state._character_sheet_task = task
+
+    def _log_sheet_task_error(done_task: asyncio.Task) -> None:
+        if done_task.cancelled():
+            return
+        exc = done_task.exception()
+        if exc is not None:
+            logger.error("Background character_sheet task failed: %s", exc)
+
+    task.add_done_callback(_log_sheet_task_error)
+    return task
+
+
+async def await_character_sheet(
+    state: Any,
+    *,
+    image_service: Any = None,
+) -> Optional[CharacterSheet]:
+    """Return locked character sheet, awaiting any in-flight background task first."""
+    existing = get_character_sheet(state)
+    if existing is not None:
+        return existing
+
+    pending_task = getattr(state, "_character_sheet_task", None)
+    if pending_task is not None:
+        try:
+            sheet = await pending_task
+        except Exception as exc:
+            logger.error("Awaiting background character_sheet task failed: %s", exc)
+            sheet = None
+        finally:
+            if getattr(state, "_character_sheet_task", None) is pending_task:
+                state._character_sheet_task = None
+        if sheet is not None:
+            return sheet
+        return get_character_sheet(state)
+
+    return await ensure_character_sheet(state, image_service=image_service)

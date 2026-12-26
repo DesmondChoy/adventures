@@ -64,6 +64,11 @@ class ChapterContent(BaseModel):
 
     content: str
     choices: List[StoryChoice]
+    image_scene: Optional[str] = Field(
+        default=None,
+        exclude=True,
+        description="Transient visual scene prompt emitted inline during structured chapter generation",
+    )
 
 
 class LessonResponse(BaseModel):
@@ -191,6 +196,8 @@ class AdventureState(BaseModel):
     _summary_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     _chapters_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     _character_visuals_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
+    _character_sheet_task: Optional[asyncio.Task] = PrivateAttr(default=None)
+    _pending_conclusion_image_tasks: List[Any] = PrivateAttr(default_factory=list)
 
     @property
     def summary_lock(self) -> asyncio.Lock:

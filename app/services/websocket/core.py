@@ -178,15 +178,27 @@ async def send_story_complete(
     logger.info("Sent story_complete message - Memory Lane button now visible")
 
     try:
-        image_tasks = await start_image_generation_tasks(
-            final_chapter.chapter_number,
-            final_chapter.chapter_type,
-            final_chapter.chapter_content,
-            state,
+        pending_tasks = list(
+            getattr(state, "_pending_conclusion_image_tasks", []) or []
         )
-        logger.info(
-            f"Started {len(image_tasks)} image generation tasks for CONCLUSION chapter"
-        )
+        if hasattr(state, "_pending_conclusion_image_tasks"):
+            state._pending_conclusion_image_tasks = []
+
+        if pending_tasks:
+            image_tasks = pending_tasks
+            logger.info(
+                f"Reusing {len(image_tasks)} pre-started image generation tasks for CONCLUSION chapter"
+            )
+        else:
+            image_tasks = await start_image_generation_tasks(
+                final_chapter.chapter_number,
+                final_chapter.chapter_type,
+                final_chapter.chapter_content,
+                state,
+            )
+            logger.info(
+                f"Started {len(image_tasks)} image generation tasks for CONCLUSION chapter"
+            )
 
         if image_tasks:
             await process_image_tasks(image_tasks, final_chapter.chapter_number, websocket)

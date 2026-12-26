@@ -39,6 +39,27 @@ def _validate_narrative(value: str) -> str:
     return cleaned
 
 
+_SCENE_HEADER = re.compile(
+    r"^\s*(?:#{1,6}\s*)?scene[_\s]+description\s*:?\s*",
+    re.IGNORECASE,
+)
+
+
+def _validate_image_scene(value: str) -> str:
+    cleaned = _SCENE_HEADER.sub("", value.strip()).strip()
+    if not cleaned:
+        raise ValueError("Image scene description cannot be empty")
+    return cleaned
+
+
+_IMAGE_SCENE_FIELD_DESCRIPTION = (
+    "A vivid 60-90 word visual description of the single most striking moment "
+    "in this chapter for an illustration. Identify the protagonist and their "
+    "agency item or companion, pose, expression, and setting details. Visual "
+    "elements and action only; no headings or narrative exposition."
+)
+
+
 class NarrativeChapterResponse(BaseModel):
     """Structured output for lesson and conclusion chapters."""
 
@@ -50,6 +71,17 @@ class NarrativeChapterResponse(BaseModel):
     @classmethod
     def validate_content(cls, value: str) -> str:
         return _validate_narrative(value)
+
+
+class IllustratedNarrativeChapterResponse(NarrativeChapterResponse):
+    """Structured output for chapter>=2 lesson and conclusion chapters with inline scene."""
+
+    image_scene: str = Field(description=_IMAGE_SCENE_FIELD_DESCRIPTION)
+
+    @field_validator("image_scene")
+    @classmethod
+    def validate_image_scene(cls, value: str) -> str:
+        return _validate_image_scene(value)
 
 
 class StoryChapterResponse(NarrativeChapterResponse):
@@ -80,9 +112,21 @@ class StoryChapterResponse(NarrativeChapterResponse):
         return cleaned
 
 
+class IllustratedStoryChapterResponse(StoryChapterResponse):
+    """Structured output for chapter>=2 story and reflect chapters with inline scene."""
+
+    image_scene: str = Field(description=_IMAGE_SCENE_FIELD_DESCRIPTION)
+
+    @field_validator("image_scene")
+    @classmethod
+    def validate_image_scene(cls, value: str) -> str:
+        return _validate_image_scene(value)
+
+
 @dataclass(frozen=True)
 class GeneratedChapter:
     """Provider-neutral chapter result after structured parsing and validation."""
 
     content: str
     choices: tuple[str, ...] = ()
+    image_scene: str | None = None
