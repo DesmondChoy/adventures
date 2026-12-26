@@ -10,27 +10,15 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from postgrest.exceptions import APIError
-from supabase.lib.client_options import SyncClientOptions
 
 from app.auth.dependencies import get_current_user_id
 from app.routers import summary_router
-from app.services.state_storage_service import StateStorageService
 from app.services.summary import SummaryService
 from app.services.websocket.persistence import store_state_with_retry
-from supabase import create_client
+from tests.helpers.supabase_storage import storage_for
 
 ADVENTURE_ID = "00000000-0000-0000-0000-000000000010"
 USER_ID = UUID("00000000-0000-0000-0000-000000000001")
-
-
-def storage_for(http_client):
-    service = object.__new__(StateStorageService)
-    service.supabase = create_client(
-        "https://projection-test.invalid", "sb_secret_test-only",
-        options=SyncClientOptions(httpx_client=http_client, persist_session=False,
-                                  auto_refresh_token=False),
-    )
-    return service
 
 
 @pytest.mark.parametrize("insert_status", [201, 403])
@@ -79,10 +67,6 @@ async def test_projected_writes_preserve_payload_ownership_results_and_errors(mo
     def handle(request):
         requests.append(request)
         assert request.headers["apikey"] == "sb_secret_test-only"
-        if request.method == "GET":
-            # Preserve the separate read used to abandon prior authenticated adventures.
-            assert request.url.params["user_id"] == f"eq.{USER_ID}"
-            return httpx.Response(200, json=[])
         assert request.url.params["select"] == "id"
         if outcome == "denied":
             return httpx.Response(403, json={"code": "42501", "message": "permission denied"})
@@ -115,13 +99,15 @@ async def test_projected_writes_preserve_payload_ownership_results_and_errors(mo
                 await service.store_state(state, **kwargs)
 
     assert state == original
-    writes = [request for request in requests if request.method != "GET"]
-    assert len(writes) == 1
+    request, = requests
     starts_game = mode != "update" and chapter_type == "story"
-    assert len(requests) == (2 if starts_game else 1)
-    request = writes[0]
+    assert request.url.path == (
+        "/rest/v1/rpc/start_adventure" if starts_game else "/rest/v1/adventures"
+    )
     assert request.method == ("PATCH" if mode == "update" else "POST")
     payload = json.loads(request.content)
+    if starts_game:
+        payload = payload["adventure"]
     assert payload["state_data"] == original
     assert payload["completed_chapter_count"] == 1
     assert payload["is_complete"] is (chapter_type == "conclusion")
@@ -137,8 +123,9 @@ async def test_projected_writes_preserve_payload_ownership_results_and_errors(mo
         assert payload["lesson_topic"] == "History"
     if mode == "upsert":
         assert payload["id"] == ADVENTURE_ID
-        assert request.url.params["on_conflict"] == "id"
-        assert {"missing=default", "resolution=merge-duplicates"} <= preferences
+        if not starts_game:
+            assert request.url.params["on_conflict"] == "id"
+            assert {"missing=default", "resolution=merge-duplicates"} <= preferences
     if response_sizes:
         assert max(response_sizes) <= 49
 
@@ -152,7 +139,8 @@ async def test_projected_creation_retry_keeps_one_preallocated_id():
 
     def handle(request):
         assert request.url.params["select"] == "id"
-        writes.append(json.loads(request.content))
+        payload = json.loads(request.content)
+        writes.append(payload.get("adventure", payload))
         if len(writes) == 1:
             return httpx.Response(503, json={"code": "503", "message": "temporarily unavailable"})
         return httpx.Response(200, json=[{"id": writes[-1]["id"]}])

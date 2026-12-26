@@ -1,13 +1,14 @@
-from types import SimpleNamespace
+import json
 from typing import Any
 
+import httpx
 import pytest
 
-from app.services.state_storage_service import StateStorageService
 from app.services.websocket.persistence import (
     STATE_SAVE_FAILED_MESSAGE,
     store_state_with_retry,
 )
+from tests.helpers.supabase_storage import mock_storage
 
 
 class _WebSocketRecorder:
@@ -35,42 +36,6 @@ class _StorageRecorder:
         if len(self.calls) <= self.failures:
             raise RuntimeError("database unavailable")
         return kwargs.get("adventure_id") or kwargs["new_adventure_id"]
-
-
-class _UpsertRecorder:
-    def __init__(self) -> None:
-        self.record: dict[str, Any] | None = None
-        self.on_conflict: str | None = None
-        self.default_to_null: bool | None = None
-        self.selected_columns: str | None = None
-
-    def upsert(
-        self,
-        record: dict[str, Any],
-        *,
-        on_conflict: str,
-        default_to_null: bool,
-    ) -> "_UpsertRecorder":
-        self.record = record
-        self.on_conflict = on_conflict
-        self.default_to_null = default_to_null
-        return self
-
-    def select(self, columns: str) -> "_UpsertRecorder":
-        self.selected_columns = columns
-        return self
-
-    def execute(self) -> SimpleNamespace:
-        return SimpleNamespace(data=[{"id": self.record["id"]}])
-
-
-class _SupabaseRecorder:
-    def __init__(self, query: _UpsertRecorder) -> None:
-        self.query = query
-
-    def table(self, table_name: str) -> _UpsertRecorder:
-        assert table_name == "adventures"
-        return self.query
 
 
 @pytest.mark.asyncio
@@ -112,22 +77,27 @@ async def test_new_state_save_reuses_preallocated_id_across_retries() -> None:
 
 
 @pytest.mark.asyncio
-async def test_preallocated_new_adventure_id_uses_upsert() -> None:
-    query = _UpsertRecorder()
-    storage = object.__new__(StateStorageService)
-    storage.supabase = _SupabaseRecorder(query)
+async def test_preallocated_guest_retry_cannot_merge_over_existing_progress() -> None:
+    requests = []
 
-    state_id = await storage.store_state(
-        {"chapters": [], "metadata": {}},
-        new_adventure_id="preallocated-id",
-    )
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=[{"id": "preallocated-id"}])
 
+    with mock_storage(handle) as storage:
+        state_id = await storage.store_state(
+            {"chapters": [], "metadata": {"client_uuid": "guest-client"}},
+            new_adventure_id="preallocated-id",
+        )
     assert state_id == "preallocated-id"
-    assert query.on_conflict == "id"
-    assert query.default_to_null is False
-    assert query.selected_columns == "id"
-    assert query.record is not None
-    assert query.record["id"] == "preallocated-id"
+    (request,) = requests
+    assert "resolution=merge-duplicates" not in request.headers["Prefer"]
+    assert request.url.path == "/rest/v1/rpc/start_adventure"
+    assert request.url.params["select"] == "id"
+    record = json.loads(request.content)["adventure"]
+    assert record["id"] == "preallocated-id"
+    assert record["user_id"] is None
+    assert record["client_uuid"] == "guest-client"
 
 
 @pytest.mark.asyncio

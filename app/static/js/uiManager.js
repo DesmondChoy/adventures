@@ -1060,47 +1060,17 @@ export async function startAdventure() {
                 const selectedName = document.querySelector(
                     '#categoryCarousel [aria-selected="true"] .carousel-title'
                 )?.textContent || toTitleCase(selectedCategory);
-                const userConfirmedAbandonment = await showConflictConfirmationModal(
+                const confirmedReplacement = await showConflictConfirmationModal(
                     currentActiveAdventureForConflictCheck,
                     { story_category: selectedName, lesson_topic: selectedLessonTopic }
                 );
-                
-                console.log('[CONFLICT DEBUG] User confirmed abandonment:', userConfirmedAbandonment);
-                
-                if (userConfirmedAbandonment) {
-                    showLoader(); // Show loader again for API calls
-                    
-                    cleanUrlResumeParam(); 
-                    if (window.appState?.wsManager) {
-                        window.appState.wsManager.adventureIdToResume = null;
-                    }
 
-                    if (!isAnonymous && authManager && authManager.accessToken) { // Google User
-                        console.log('[CONFLICT DEBUG] Abandoning adventure for Google user...');
-                        try {
-                            const abandonResponse = await fetch(`/api/adventure/${currentActiveAdventureForConflictCheck.adventure_id}/abandon`, {
-                                method: 'POST',
-                                headers: { 'Authorization': `Bearer ${authManager.accessToken}` }
-                            });
-                            if (!abandonResponse.ok) {
-                                 console.error('Failed to abandon active adventure via API.');
-                                 showError('Could not abandon previous adventure. Please try again.');
-                                 hideLoader(); return;
-                            }
-                            console.log('[CONFLICT DEBUG] Adventure abandoned successfully');
-                        } catch (error) {
-                            console.error('Error abandoning adventure via API:', error);
-                            showError('Error abandoning previous adventure.');
-                            hideLoader(); return;
-                        }
-                    } else if (isAnonymous) { // Guest User
-                        console.log('[CONFLICT DEBUG] Guest user - no explicit abandonment API call needed');
-                        // No explicit API call for guest abandonment here.
-                    }
-                } else { // User cancelled conflict modal
-                    console.log('[CONFLICT DEBUG] User cancelled conflict modal');
-                    hideLoader(); 
-                    return; 
+                if (!confirmedReplacement) return;
+
+                // The server retires the prior adventure when the new save commits.
+                cleanUrlResumeParam();
+                if (window.appState?.wsManager) {
+                    window.appState.wsManager.adventureIdToResume = null;
                 }
             } catch (error) {
                 console.error('[CONFLICT DEBUG] Error with conflict modal:', error);

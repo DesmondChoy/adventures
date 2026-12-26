@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 import logging
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 from uuid import UUID
 import os
 from supabase import create_client, Client
@@ -80,8 +80,8 @@ class StateStorageService:
     ) -> str:
         """
         Store adventure state data in Supabase and return the unique ID.
-        If adventure_id is provided, updates the existing record (upsert).
-        If not provided, creates a new record.
+        If adventure_id is provided, updates the existing record.
+        New playable adventures replace prior saves for the same owner atomically.
 
         Args:
             state_data: The complete adventure state data
@@ -238,6 +238,10 @@ class StateStorageService:
                 # If user_id is present, enforce ownership at the query layer.
                 if user_id_for_db is not None:
                     query = query.eq("user_id", user_id_for_db)
+                if not is_complete:
+                    # Checkpoints from an older connection cannot reopen a
+                    # retired save. Final saves can retry a committed write.
+                    query = query.eq("is_complete", False)
 
                 response = query.select("id").execute()
 
@@ -253,21 +257,19 @@ class StateStorageService:
                 )
                 return adventure_id
             else:
-                # Only a new playable adventure replaces the user's active game.
-                if user_id and not is_complete:
-                    abandon_success = await self._abandon_all_incomplete_adventures(
-                        user_id
-                    )
-                    if not abandon_success:
-                        # Log a warning but proceed with creating the new adventure.
-                        # The alternative would be to raise an error and prevent new adventure creation,
-                        # but that might be a worse UX if abandoning fails for some reason.
-                        logger.warning(
-                            f"store_state: Proceeding to create new adventure for user {user_id} despite failure to abandon previous ones."
-                        )
-
                 if new_adventure_id:
                     record["id"] = new_adventure_id
+
+                if not is_complete:
+                    # One transaction starts a playable adventure and retires
+                    # earlier saves for an authenticated owner. A retry never
+                    # overwrites an existing row, including a guest's progress.
+                    response = (
+                        self.supabase.rpc("start_adventure", {"adventure": record})
+                        .select("id")
+                        .execute()
+                    )
+                elif new_adventure_id:
                     response = (
                         self.supabase.table("adventures")
                         .upsert(
@@ -295,7 +297,9 @@ class StateStorageService:
                         "Failed to store state: No data returned from Supabase"
                     )
 
-                adventure_id = new_adventure_id or response.data[0]["id"]
+                adventure_id = response.data[0]["id"]
+                if not adventure_id or (new_adventure_id and adventure_id != new_adventure_id):
+                    raise ValueError("Stored adventure ID does not match the requested ID")
                 logger.info(
                     f"Stored state with {completed_chapter_count} chapters and {len(state_data.get('chapter_summaries', []))} summaries"
                 )
@@ -408,7 +412,8 @@ class StateStorageService:
     ) -> Optional[str]:
         """
         Find an active (incomplete) adventure that matches the specified story and lesson.
-        Prioritizes user_id if provided, otherwise uses client_uuid.
+        An authenticated lookup never falls back to client_uuid. Read failures
+        propagate so a failed resume cannot start a replacement.
 
         Args:
             client_uuid: Optional client's UUID.
@@ -429,7 +434,7 @@ class StateStorageService:
             # Build base query
             query = (
                 self.supabase.table("adventures")
-                .select("id, updated_at, story_category, lesson_topic")
+                .select("id")
                 .eq("is_complete", False)
                 .order("updated_at", desc=True)
                 .limit(1)
@@ -441,62 +446,18 @@ class StateStorageService:
             if lesson_topic:
                 query = query.eq("lesson_topic", lesson_topic)
 
-            adventure_id_found = None
-
             if user_id:
-                logger.info(
-                    f"Looking for active adventure for user_id: {user_id}"
-                    f"{f', story: {story_category}' if story_category else ''}"
-                    f"{f', lesson: {lesson_topic}' if lesson_topic else ''}"
-                )
-                response_user = query.eq("user_id", str(user_id)).execute()
-                if response_user.data and len(response_user.data) > 0:
-                    adventure_id_found = response_user.data[0]["id"]
-                    logger.info(
-                        f"Found matching active adventure with ID: {adventure_id_found} for user_id: {user_id}"
-                    )
-                    return adventure_id_found
-                else:
-                    logger.info(
-                        f"No matching active adventure found for user_id: {user_id}"
-                        f"{f' with story: {story_category}' if story_category else ''}"
-                        f"{f' and lesson: {lesson_topic}' if lesson_topic else ''}"
-                    )
-
-            # If not found by user_id (or user_id was not provided) and client_uuid is available, try client_uuid
-            if not adventure_id_found and client_uuid:
-                logger.info(
-                    f"Looking for active adventure for client_uuid: {client_uuid}"
-                    f"{f', story: {story_category}' if story_category else ''}"
-                    f"{f', lesson: {lesson_topic}' if lesson_topic else ''}"
-                    f" (user_id search failed or user_id not provided)"
-                )
-                response_client = query.eq("client_uuid", client_uuid).execute()
-                if response_client.data and len(response_client.data) > 0:
-                    adventure_id_found = response_client.data[0]["id"]
-                    logger.info(
-                        f"Found matching active adventure with ID: {adventure_id_found} for client_uuid: {client_uuid}"
-                    )
-                    return adventure_id_found
-                else:
-                    logger.info(
-                        f"No matching active adventure found for client_uuid: {client_uuid}"
-                        f"{f' with story: {story_category}' if story_category else ''}"
-                        f"{f' and lesson: {lesson_topic}' if lesson_topic else ''}"
-                    )
-
-            if not adventure_id_found:
-                logger.info(
-                    f"No active adventure found for user_id: {user_id} or client_uuid: {client_uuid}"
-                )
-
-            return None  # Explicitly return None if no adventure is found by either identifier
+                query = query.eq("user_id", str(user_id))
+            else:
+                query = query.eq("client_uuid", client_uuid).is_("user_id", "null")
+            response = query.execute()
+            return response.data[0]["id"] if response.data else None
 
         except Exception as e:
             logger.error(
                 f"Error finding active adventure (user_id: {user_id}, client_uuid: {client_uuid}): {str(e)}"
             )
-            return None
+            raise
 
     async def get_user_current_adventure_for_resume(
         self, user_id: UUID
@@ -541,40 +502,7 @@ class StateStorageService:
             logger.error(
                 f"get_user_current_adventure_for_resume: Error fetching current adventure for user_id {user_id}: {str(e)}"
             )
-            return None
-
-    async def get_all_user_incomplete_adventures(
-        self, user_id: UUID
-    ) -> List[Dict[str, Any]]:
-        """
-        Get ALL incomplete adventures for a user (not just the most recent one).
-        Used for comprehensive abandonment logic.
-
-        Args:
-            user_id: The UUID of the user.
-
-        Returns:
-            List[Dict[str, Any]]: List of all incomplete adventures for the user.
-        """
-        try:
-            response = (
-                self.supabase.table("adventures")
-                .select(
-                    "id, story_category, lesson_topic, completed_chapter_count, updated_at"
-                )
-                .eq("user_id", str(user_id))
-                .eq("is_complete", False)
-                .order("updated_at", desc=True)
-                .execute()
-            )
-
-            return response.data if response.data else []
-
-        except Exception as e:
-            logger.error(
-                f"get_all_user_incomplete_adventures: Error fetching incomplete adventures for user_id {user_id}: {str(e)}"
-            )
-            return []
+            raise
 
     async def abandon_adventure(self, adventure_id: str, user_id: UUID) -> bool:
         """
@@ -658,41 +586,6 @@ class StateStorageService:
             )
             return 0
 
-
-
-    async def _abandon_all_incomplete_adventures(self, user_id: UUID) -> bool:
-        """
-        Internal helper to find and abandon ALL of a user's existing incomplete adventures.
-        This replaces the old single-adventure abandonment logic.
-        """
-        # Get ALL incomplete adventures for this user
-        incomplete_adventures = await self.get_all_user_incomplete_adventures(user_id)
-
-        if not incomplete_adventures:
-            return True  # No adventures to abandon, so proceed.
-
-        # Abandon each incomplete adventure
-        abandoned_count = 0
-        failed_count = 0
-
-        for adventure in incomplete_adventures:
-            adventure_id = adventure["id"]
-            abandoned_successfully = await self.abandon_adventure(adventure_id, user_id)
-            if abandoned_successfully:
-                abandoned_count += 1
-            else:
-                failed_count += 1
-                logger.warning(
-                    f"_abandon_all_incomplete_adventures: Failed to abandon adventure {adventure_id} for user {user_id}"
-                )
-
-        logger.info(
-            f"_abandon_all_incomplete_adventures: Summary for user {user_id}: {abandoned_count} abandoned, {failed_count} failed"
-        )
-
-        # Return True if we abandoned at least some adventures, or if there were none to abandon
-        return failed_count == 0
-
     async def get_active_adventure_by_client_uuid(
         self, client_uuid: str
     ) -> Optional[Dict[str, Any]]:
@@ -770,4 +663,4 @@ class StateStorageService:
             logger.error(
                 f"get_active_adventure_by_client_uuid_for_user: Error fetching adventure for client_uuid {client_uuid}, user {user_id}: {str(e)}"
             )
-            return None
+            raise

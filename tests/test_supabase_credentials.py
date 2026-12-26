@@ -3,6 +3,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from postgrest.exceptions import APIError
 from supabase.lib.client_options import SyncClientOptions
 
 from supabase import create_client
@@ -119,12 +120,20 @@ async def test_optional_single_storage_reads(method, args, outcome, caplog):
             ),
         )
         with caplog.at_level(logging.ERROR, logger="story_app"):
-            result = await getattr(storage, method)(*args)
+            # A denied resume check must reach the caller so it can retry.
+            if outcome == "denied" and method in {
+                "get_user_current_adventure_for_resume",
+                "get_active_adventure_by_client_uuid_for_user",
+            }:
+                with pytest.raises(APIError, match="permission denied"):
+                    await getattr(storage, method)(*args)
+            else:
+                result = await getattr(storage, method)(*args)
+                if outcome == "found":
+                    assert result == (record["state_data"] if method == "get_state" else record)
+                else:
+                    assert result is None
 
-    if outcome == "found":
-        assert result == (record["state_data"] if method == "get_state" else record)
-    else:
-        assert result is None
     assert len(requests) == 1
     assert requests[0].url.path == "/rest/v1/adventures"
     errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
