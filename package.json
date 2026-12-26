@@ -2,6 +2,8 @@
   "name": "coya_app_2025",
   "scripts": {
     "test:migrations": "node --test tests/migrations.test.mjs",
+    "test:memory-lane": "playwright test -c tests/memory_lane/playwright.config.ts --project=scoring",
+    "preview:memory-lane": "playwright test -c tests/memory_lane/playwright.config.ts --project=preview --headed",
     "test:browser": "playwright test",
     "test:browser:ci": "playwright test --grep-invert @visual",
     "test:visual:carousel": "playwright test tests/playwright/carousel-visual.spec.ts",
@@ -12,6 +14,8 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "0.3.14",
-    "@playwright/test": "^1.56.1"
+    "@playwright/test": "^1.56.1",
+    "dompurify": "3.4.11",
+    "marked": "15.0.12"
   }
 }

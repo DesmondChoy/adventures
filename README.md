@@ -184,7 +184,7 @@ repo root on `PYTHONPATH`.
 
 | Task | Command |
 | --- | --- |
-| Run all local Playwright tests | `npm run test:browser` |
+| Run the main Playwright suite | `npm run test:browser` |
 | Run deterministic CI browser tests | `npm run test:browser:ci` |
 | Run carousel visual regression tests | `npm run test:visual:carousel` |
 | Refresh carousel screenshots | `npm run test:visual:carousel:update` |
@@ -202,6 +202,35 @@ run the automated preflight first, complete the real 10-chapter journey and Memo
 handoff in Codex Browser, then audit the saved adventure and telemetry directly
 in Supabase.
 
+### Memory Lane from Chapter 10
+
+Both commands resume a [saved Clockwork Sky City adventure](tests/memory_lane/chapter_10.json)
+at the conclusion. You can try the ending without generating the first nine
+chapters or setting up a Supabase project, API keys or a local `.env` file.
+
+Complete steps 1 and 2 of [local setup](#local-setup) to install the Python
+dependencies in `.venv`. Then run these commands from the repository root once.
+
+```bash
+npm ci
+npx playwright install chromium
+```
+
+- `npm run preview:memory-lane` opens Chromium at Chapter 10 with **2 of 3**
+  astronomy questions correct **(67%)**. Click **Take a Trip Down Memory Lane**
+  to explore the ten recaps and review each answer. Close the window to stop
+  the server. Run the command again to reset the adventure.
+- `npm run test:memory-lane` checks **0/3 (0%), 1/3 (33%), 2/3 (67%) and
+  3/3 (100%)** in Chromium. Each test checks the score at the ending, clicks
+  the button, verifies the saved completion and summary API response, expands
+  all ten recaps and checks the grading of every answer. CI runs these tests
+  on pull requests.
+
+Run one command at a time. Each starts the app on `127.0.0.1:8179` with a
+temporary SQLite database. The browser uses the app's WebSocket and summary
+page. The local server simulates sign-in and telemetry, supplies a fixed
+Chapter 10 recap and uses a local illustration. No model calls are needed.
+
 ### Simulations and summary tooling
 
 | Task | Command |
@@ -213,7 +242,7 @@ in Supabase.
 | Generate chapter summaries from the latest saved simulation state | `python tests/simulations/generate_chapter_summaries.py --compact` |
 | Generate React-compatible summary JSON | `python tests/simulations/generate_chapter_summaries.py --react-json --react-output tests/summary_data.json` |
 | Preview the summary page with saved simulation data | `python tests/summary_chapter_preview.py --state-file logs/simulations/simulation_state_<timestamp>_<run_id>.json --port 8001` |
-| Validate the summary button flow | `python -m pytest tests/test_summary_button_flow.py -q` |
+| Check summary reconstruction and formatting in Python | `python -m pytest tests/test_summary_button_flow.py -q` |
 
 ### Utilities
 

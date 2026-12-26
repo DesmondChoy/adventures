@@ -1,0 +1,329 @@
+{
+  "current_chapter_id": "chapter_9_1",
+  "chapters": [
+    {
+      "chapter_number": 1,
+      "content": "Three low hoots rolled over Clockwork Sky City. The last ferry was circling in the clouds, and every lamp on the dock had gone dark. Three friends offered to help.",
+      "chapter_type": "story",
+      "response": {"chosen_path": "chapter_1_1", "choice_text": "Clever Squirrel - Fix the dock lights"},
+      "chapter_content": {
+        "content": "Three low hoots rolled over Clockwork Sky City. The last ferry was circling in the clouds, and every lamp on the dock had gone dark. Three friends offered to help.",
+        "choices": [
+          {"text": "Wise Owl - Scout the clouds", "next_chapter": "chapter_1_0"},
+          {"text": "Clever Squirrel - Fix the dock lights", "next_chapter": "chapter_1_1"},
+          {"text": "Tiny Dragon - Light a signal fire", "next_chapter": "chapter_1_2"}
+        ]
+      },
+      "question": null
+    },
+    {
+      "chapter_number": 2,
+      "content": "Clever Squirrel led you to the observatory. Three stars marked a golden dial on the door. A tiny arrow pointed to the words “Nearest to Earth.”",
+      "chapter_type": "lesson",
+      "response": {
+        "question": {
+          "question": "Which star is closest to Earth?",
+          "answers": [
+            {"text": "Sirius", "is_correct": false},
+            {"text": "The Sun", "is_correct": true},
+            {"text": "Polaris", "is_correct": false}
+          ],
+          "explanation": "Earth orbits the Sun. Light from the Sun reaches us in about eight minutes, while light from other stars takes years."
+        },
+        "chosen_answer": "The Sun",
+        "is_correct": true
+      },
+      "chapter_content": {
+        "content": "Clever Squirrel led you to the observatory. Three stars marked a golden dial on the door. A tiny arrow pointed to the words “Nearest to Earth.”",
+        "choices": [
+          {"text": "Sirius", "next_chapter": "wrong1"},
+          {"text": "The Sun", "next_chapter": "correct"},
+          {"text": "Polaris", "next_chapter": "wrong3"}
+        ]
+      },
+      "question": {
+        "question": "Which star is closest to Earth?",
+        "answers": [
+          {"text": "Sirius", "is_correct": false},
+          {"text": "The Sun", "is_correct": true},
+          {"text": "Polaris", "is_correct": false}
+        ],
+        "explanation": "Earth orbits the Sun. Light from the Sun reaches us in about eight minutes, while light from other stars takes years."
+      }
+    },
+    {
+      "chapter_number": 3,
+      "content": "The door swung open. A brass Sun glowed above a little Earth, but its silver Moon hung still. Bundles of wire snaked out under the floor.",
+      "chapter_type": "story",
+      "response": {"chosen_path": "chapter_3_0", "choice_text": "Trace the wires"},
+      "chapter_content": {
+        "content": "The door swung open. A brass Sun glowed above a little Earth, but its silver Moon hung still. Bundles of wire snaked out under the floor.",
+        "choices": [
+          {"text": "Trace the wires", "next_chapter": "chapter_3_0"},
+          {"text": "Wind the brass Sun", "next_chapter": "chapter_3_1"},
+          {"text": "Look through the telescope", "next_chapter": "chapter_3_2"}
+        ]
+      },
+      "question": null
+    },
+    {
+      "chapter_number": 4,
+      "content": "The wires ran straight to the dock lamps. Clever Squirrel opened the little Moon to check its bulb. It was hollow!",
+      "chapter_type": "lesson",
+      "response": {
+        "question": {
+          "question": "Why does the Moon look bright at night?",
+          "answers": [
+            {"text": "It makes its own light", "is_correct": false},
+            {"text": "It reflects light from city lamps", "is_correct": false},
+            {"text": "It reflects sunlight", "is_correct": true}
+          ],
+          "explanation": "Sunlight bounces off the Moon’s surface and travels to our eyes. The Moon has no light source of its own."
+        },
+        "chosen_answer": "It makes its own light",
+        "is_correct": false
+      },
+      "chapter_content": {
+        "content": "The wires ran straight to the dock lamps. Clever Squirrel opened the little Moon to check its bulb. It was hollow!",
+        "choices": [
+          {"text": "It makes its own light", "next_chapter": "wrong1"},
+          {"text": "It reflects light from city lamps", "next_chapter": "wrong2"},
+          {"text": "It reflects sunlight", "next_chapter": "correct"}
+        ]
+      },
+      "question": {
+        "question": "Why does the Moon look bright at night?",
+        "answers": [
+          {"text": "It makes its own light", "is_correct": false},
+          {"text": "It reflects light from city lamps", "is_correct": false},
+          {"text": "It reflects sunlight", "is_correct": true}
+        ],
+        "explanation": "Sunlight bounces off the Moon’s surface and travels to our eyes. The Moon has no light source of its own."
+      }
+    },
+    {
+      "chapter_number": 5,
+      "content": "If the real Moon could reflect sunlight, the little one could too. Clever Squirrel handed you a cloth and a tin of polish.",
+      "chapter_type": "reflect",
+      "response": {"chosen_path": "chapter_5_1", "choice_text": "Polish the silver shell"},
+      "chapter_content": {
+        "content": "If the real Moon could reflect sunlight, the little one could too. Clever Squirrel handed you a cloth and a tin of polish.",
+        "choices": [
+          {"text": "Hold a mirror by the Moon", "next_chapter": "chapter_5_0"},
+          {"text": "Polish the silver shell", "next_chapter": "chapter_5_1"},
+          {"text": "Move the Sun closer", "next_chapter": "chapter_5_2"}
+        ]
+      },
+      "question": null
+    },
+    {
+      "chapter_number": 6,
+      "content": "A fleck of light landed on a latch. Out popped a brass sparrow, fast asleep. A round hole in its chest was just the size of a marble.",
+      "chapter_type": "story",
+      "response": {"chosen_path": "chapter_6_2", "choice_text": "Search the drawer below"},
+      "chapter_content": {
+        "content": "A fleck of light landed on a latch. Out popped a brass sparrow, fast asleep. A round hole in its chest was just the size of a marble.",
+        "choices": [
+          {"text": "Check the sparrow’s wings", "next_chapter": "chapter_6_0"},
+          {"text": "Turn the latch again", "next_chapter": "chapter_6_1"},
+          {"text": "Search the drawer below", "next_chapter": "chapter_6_2"}
+        ]
+      },
+      "question": null
+    },
+    {
+      "chapter_number": 7,
+      "content": "The drawer held three planet beads and a note. “Give the sparrow the Red Planet.” Clever Squirrel held out a paw.",
+      "chapter_type": "lesson",
+      "response": {
+        "question": {
+          "question": "Which planet is known as the Red Planet?",
+          "answers": [
+            {"text": "Mars", "is_correct": true},
+            {"text": "Venus", "is_correct": false},
+            {"text": "Neptune", "is_correct": false}
+          ],
+          "explanation": "Iron in the dust on Mars has rusted. The rusty dust gives much of the planet its reddish color."
+        },
+        "chosen_answer": "Mars",
+        "is_correct": true
+      },
+      "chapter_content": {
+        "content": "The drawer held three planet beads and a note. “Give the sparrow the Red Planet.” Clever Squirrel held out a paw.",
+        "choices": [
+          {"text": "Mars", "next_chapter": "correct"},
+          {"text": "Venus", "next_chapter": "wrong2"},
+          {"text": "Neptune", "next_chapter": "wrong3"}
+        ]
+      },
+      "question": {
+        "question": "Which planet is known as the Red Planet?",
+        "answers": [
+          {"text": "Mars", "is_correct": true},
+          {"text": "Venus", "is_correct": false},
+          {"text": "Neptune", "is_correct": false}
+        ],
+        "explanation": "Iron in the dust on Mars has rusted. The rusty dust gives much of the planet its reddish color."
+      }
+    },
+    {
+      "chapter_number": 8,
+      "content": "The sparrow blinked. “Late for work!” it chirped, darting out the window. It had a tiny lamplighter’s badge pinned to its wing.",
+      "chapter_type": "story",
+      "response": {"chosen_path": "chapter_8_0", "choice_text": "Follow it to the dock"},
+      "chapter_content": {
+        "content": "The sparrow blinked. “Late for work!” it chirped, darting out the window. It had a tiny lamplighter’s badge pinned to its wing.",
+        "choices": [
+          {"text": "Follow it to the dock", "next_chapter": "chapter_8_0"},
+          {"text": "Call it back", "next_chapter": "chapter_8_1"},
+          {"text": "Ask about its badge", "next_chapter": "chapter_8_2"}
+        ]
+      },
+      "question": null
+    },
+    {
+      "chapter_number": 9,
+      "content": "The sparrow tapped a winding key beside the first lamp. You tried to turn it, but the key stuck halfway. Another hoot rumbled through the clouds.",
+      "chapter_type": "story",
+      "response": {"chosen_path": "chapter_9_1", "choice_text": "Turn the key with Clever Squirrel"},
+      "chapter_content": {
+        "content": "The sparrow tapped a winding key beside the first lamp. You tried to turn it, but the key stuck halfway. Another hoot rumbled through the clouds.",
+        "choices": [
+          {"text": "Ask the sparrow for oil", "next_chapter": "chapter_9_0"},
+          {"text": "Turn the key with Clever Squirrel", "next_chapter": "chapter_9_1"},
+          {"text": "Fetch a longer handle", "next_chapter": "chapter_9_2"}
+        ]
+      },
+      "question": null
+    },
+    {
+      "chapter_number": 10,
+      "content": "Click! The brass sparrow swooped down the dock. One by one, the lamps lit up under its wings.\n\nThe last sky ferry slipped out of the clouds. The first passenger down the ramp was the baker, with a warm cinnamon bun for each of you.\n\nClever Squirrel broke off a crumb for the sparrow. It tucked the crumb under its badge and chirped, “Breakfast for the early shift!”",
+      "chapter_type": "conclusion",
+      "response": null,
+      "chapter_content": {
+        "content": "Click! The brass sparrow swooped down the dock. One by one, the lamps lit up under its wings.\n\nThe last sky ferry slipped out of the clouds. The first passenger down the ramp was the baker, with a warm cinnamon bun for each of you.\n\nClever Squirrel broke off a crumb for the sparrow. It tucked the crumb under its badge and chirped, “Breakfast for the early shift!”",
+        "choices": []
+      },
+      "question": null
+    }
+  ],
+  "story_length": 10,
+  "planned_chapter_types": [
+    "story",
+    "lesson",
+    "story",
+    "lesson",
+    "reflect",
+    "story",
+    "lesson",
+    "story",
+    "story",
+    "conclusion"
+  ],
+  "current_storytelling_phase": "Return",
+  "selected_narrative_elements": {
+    "settings": "The observatory and skyship dock in Clockwork Sky City",
+    "characters": "A brass sparrow",
+    "objects": "A model of the solar system",
+    "events": "The dock lamps go dark"
+  },
+  "selected_sensory_details": {
+    "visuals": "Brass wings in lamplight",
+    "sounds": "A ferry horn in the clouds",
+    "smells": "Warm cinnamon buns",
+    "textures": "A stiff brass key beneath your fingers"
+  },
+  "selected_theme": "Teamwork",
+  "selected_moral_teaching": "A friend can help when a job is too big for one pair of hands.",
+  "selected_plot_twist": "The brass sparrow is the city lamplighter.",
+  "protagonist_description": "A young tinkerer in blue overalls.",
+  "protagonist_name": "Pip",
+  "character_visuals": {
+    "AGENCY_Clever Squirrel": "a tiny squirrel in a chestnut-brown coat, wearing a leather tool belt jingling with gadgets, and eyes like bright stars"
+  },
+  "chapter_summaries": [
+    "When the dock lights went out, you chose Clever Squirrel to help the last sky ferry find its way.",
+    "You learned that the Sun is our nearest star as the observatory lock clicked open.",
+    "You traced the wires from a tiny model of the sky to the dock lamps.",
+    "Clever Squirrel found no bulb inside the model Moon, giving you a clue about moonlight.",
+    "You polished the model Moon so it could bounce light from the brass Sun onto a hidden latch.",
+    "A latch sprang open to reveal a brass sparrow with an empty socket in its chest.",
+    "The red bead for Mars fitted perfectly into the sparrow’s chest.",
+    "You spotted a lamplighter’s badge on the sparrow’s wing and followed it to the dock.",
+    "You and Clever Squirrel turned the stiff key together while the sparrow spread its wings."
+  ],
+  "summary_chapter_titles": [
+    "A Horn in the Clouds",
+    "The Golden Dial",
+    "A Sky in Miniature",
+    "The Dark Moon",
+    "A Spot of Silver",
+    "The Sleeping Sparrow",
+    "The Red Planet",
+    "A Bird with a Job",
+    "One More Turn"
+  ],
+  "lesson_questions": [
+    {
+      "question": "Which star is closest to Earth?",
+      "answers": [
+        {"text": "Sirius", "is_correct": false},
+        {"text": "The Sun", "is_correct": true},
+        {"text": "Polaris", "is_correct": false}
+      ],
+      "explanation": "Earth orbits the Sun. Light from the Sun reaches us in about eight minutes, while light from other stars takes years.",
+      "chosen_answer": "The Sun",
+      "is_correct": true,
+      "correct_answer": "The Sun"
+    },
+    {
+      "question": "Why does the Moon look bright at night?",
+      "answers": [
+        {"text": "It makes its own light", "is_correct": false},
+        {"text": "It reflects light from city lamps", "is_correct": false},
+        {"text": "It reflects sunlight", "is_correct": true}
+      ],
+      "explanation": "Sunlight bounces off the Moon’s surface and travels to our eyes. The Moon has no light source of its own.",
+      "chosen_answer": "It makes its own light",
+      "is_correct": false,
+      "correct_answer": "It reflects sunlight"
+    },
+    {
+      "question": "Which planet is known as the Red Planet?",
+      "answers": [
+        {"text": "Mars", "is_correct": true},
+        {"text": "Venus", "is_correct": false},
+        {"text": "Neptune", "is_correct": false}
+      ],
+      "explanation": "Iron in the dust on Mars has rusted. The rusty dust gives much of the planet its reddish color.",
+      "chosen_answer": "Mars",
+      "is_correct": true,
+      "correct_answer": "Mars"
+    }
+  ],
+  "metadata": {
+    "agency": {
+      "type": "choice",
+      "name": "Clever Squirrel",
+      "description": "Clever Squirrel - Fix the dock lights",
+      "category": "Choose a Companion",
+      "visual_details": "a tiny squirrel in a chestnut-brown coat, wearing a leather tool belt jingling with gadgets, and eyes like bright stars",
+      "properties": {"strength": 1},
+      "growth_history": [],
+      "references": [
+        {"chapter": 2, "has_reference": true, "chapter_type": "lesson"},
+        {"chapter": 3, "has_reference": false, "chapter_type": "story"},
+        {"chapter": 4, "has_reference": true, "chapter_type": "lesson"},
+        {"chapter": 5, "has_reference": true, "chapter_type": "reflect"},
+        {"chapter": 6, "has_reference": false, "chapter_type": "story"},
+        {"chapter": 7, "has_reference": true, "chapter_type": "lesson"},
+        {"chapter": 8, "has_reference": false, "chapter_type": "story"},
+        {"chapter": 9, "has_reference": false, "chapter_type": "story"},
+        {"chapter": 10, "has_reference": true, "chapter_type": "conclusion"}
+      ]
+    },
+    "story_category": "clockwork_sky_city",
+    "lesson_topic": "Astronomy"
+  }
+}
