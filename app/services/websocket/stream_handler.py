@@ -12,8 +12,7 @@ from app.models.story import (
     ChapterContent,
     ChapterData,
     AdventureState,
-    StoryChoice,
-)  # Changed ChapterChoice to StoryChoice
+)
 
 from app.services.adventure_state_manager import AdventureStateManager
 from .content_generator import clean_chapter_content
@@ -55,7 +54,6 @@ def get_display_chapter_number(state: AdventureState) -> int:
     return len(state.chapters)  # Show completed chapters, not next to generate
 
 # Constants for streaming optimization
-WORD_BATCH_SIZE = 1  # Reduced to stream word by word
 WORD_DELAY = 0.02  # Delay between words
 PARAGRAPH_DELAY = 0.1  # Delay between paragraphs
 
@@ -150,30 +148,19 @@ async def _record_chapter_viewed(
 async def stream_chapter_content(
     websocket: WebSocket,
     state: AdventureState,
-    adventure_id: Optional[str] = None,  # Added for telemetry
-    story_category: Optional[str] = None,  # Added for telemetry
-    lesson_topic: Optional[str] = None,  # Added for telemetry
-    connection_data: Optional[Dict[str, Any]] = None,  # Added for storing start time
-    # For non-resumption:
+    adventure_id: Optional[str] = None,
+    story_category: Optional[str] = None,
+    lesson_topic: Optional[str] = None,
+    connection_data: Optional[Dict[str, Any]] = None,
     generated_chapter_content_model: Optional[ChapterContent] = None,
     generated_sampled_question_dict: Optional[Dict[str, Any]] = None,
-    # For resumption:
     is_resumption: bool = False,
-    resumption_chapter_content_dict: Optional[Dict[str, Any]] = None,
-    resumption_sampled_question_dict: Optional[Dict[str, Any]] = None,
-    resumption_chapter_number: Optional[int] = None,
-    resumption_chapter_type: Optional[ChapterType] = None,
-    # For live streaming bypass:
-    already_streamed: bool = False,  # New parameter
+    saved_chapter: Optional[ChapterData] = None,
+    already_streamed: bool = False,
 ) -> None:
     """Stream chapter content and send chapter data to the client.
     Handles both new chapter generation and resumption of an existing chapter.
     """
-    final_chapter_content_pydantic: ChapterContent
-    final_sampled_question_as_dict: Optional[Dict[str, Any]]
-    current_chapter_number_to_send: int
-    current_chapter_type_to_send: ChapterType
-    content_to_stream: str
     image_tasks: List[asyncio.Task] = []
 
     if already_streamed:
@@ -209,17 +196,8 @@ async def stream_chapter_content(
         return
 
     if is_resumption:
-        logger.info(
-            f"Resuming chapter. Using provided chapter content and question data dicts for chapter {resumption_chapter_number}."
-        )
-        if (
-            resumption_chapter_content_dict is None
-            or resumption_chapter_number is None
-            or resumption_chapter_type is None
-        ):
-            logger.error(
-                "Resumption error: missing resumption_chapter_content_dict, resumption_chapter_number, or resumption_chapter_type."
-            )
+        if saved_chapter is None:
+            logger.error("Missing saved chapter for replay")
             await websocket.send_json(
                 {
                     "type": "error",
@@ -228,62 +206,11 @@ async def stream_chapter_content(
             )
             return
 
-        try:
-            parsed_choices_for_resumption = []
-            raw_choices = resumption_chapter_content_dict.get("choices", [])
-            if raw_choices:  # Ensure raw_choices is not None
-                for choice_data in raw_choices:
-                    if (
-                        isinstance(choice_data, dict)
-                        and "text" in choice_data
-                        and "next_chapter" in choice_data
-                    ):
-                        parsed_choices_for_resumption.append(
-                            StoryChoice(  # Changed ChapterChoice to StoryChoice
-                                text=choice_data["text"],
-                                next_chapter=str(choice_data["next_chapter"]),
-                            )
-                        )
-                    elif isinstance(
-                        choice_data,
-                        StoryChoice,  # Changed ChapterChoice to StoryChoice
-                    ):  # Should not happen if .dict() was called from Pydantic model
-                        parsed_choices_for_resumption.append(choice_data)
-                    else:
-                        logger.warning(
-                            f"Skipping invalid choice data during resumption: {choice_data}"
-                        )
-
-            final_chapter_content_pydantic = ChapterContent(
-                content=resumption_chapter_content_dict.get("content", ""),
-                choices=parsed_choices_for_resumption,
-            )
-            final_sampled_question_as_dict = resumption_sampled_question_dict
-
-            current_chapter_number_to_send = resumption_chapter_number
-            current_chapter_type_to_send = resumption_chapter_type
-
-        except Exception as e:
-            logger.error(
-                f"Error reconstructing ChapterContent from dict during resumption: {e}",
-                exc_info=True,
-            )
-            await websocket.send_json(
-                {
-                    "type": "error",
-                    "message": "Failed to resume chapter: content parsing error.",
-                }
-            )
-            return
-
-        content_to_stream = clean_chapter_content(
-            final_chapter_content_pydantic.content
-        )
-        logger.info(
-            f"Skipping image generation for resumed chapter {current_chapter_number_to_send}"
-        )
-
-    else:  # Not resumption
+        chapter_content = saved_chapter.chapter_content
+        question = saved_chapter.question or None
+        chapter_number = saved_chapter.chapter_number
+        chapter_type = saved_chapter.chapter_type
+    else:
         if generated_chapter_content_model is None:
             logger.error("Non-resumption call missing generated_chapter_content_model.")
             await websocket.send_json(
@@ -293,49 +220,46 @@ async def stream_chapter_content(
                 }
             )
             return
-        final_chapter_content_pydantic = generated_chapter_content_model
-        final_sampled_question_as_dict = generated_sampled_question_dict
+        chapter_content = generated_chapter_content_model
+        question = generated_sampled_question_dict
 
         # Get chapter number from the last chapter that was just appended
-        current_chapter_number_to_send = state.chapters[-1].chapter_number
+        chapter_number = state.chapters[-1].chapter_number
         logger.debug(
-            f"Chapter number from appended chapter: {current_chapter_number_to_send}. State has {len(state.chapters)} existing chapters."
+            f"Chapter number from appended chapter: {chapter_number}. State has {len(state.chapters)} existing chapters."
         )
-        if current_chapter_number_to_send < 1:
+        if chapter_number < 1:
             logger.warning(
-                f"Invalid chapter number {current_chapter_number_to_send} for new chapter, setting to 1"
+                f"Invalid chapter number {chapter_number} for new chapter, setting to 1"
             )
-            current_chapter_number_to_send = 1
+            chapter_number = 1
 
-        chapter_type_index = current_chapter_number_to_send - 1
+        chapter_type_index = chapter_number - 1
         if chapter_type_index < 0 or chapter_type_index >= len(
             state.planned_chapter_types
         ):
             logger.error(
                 f"Chapter type index {chapter_type_index} out of range for planned_chapter_types with length {len(state.planned_chapter_types)}"
             )
-            current_chapter_type_to_send = ChapterType.STORY  # Fallback
+            chapter_type = ChapterType.STORY  # Fallback
         else:
             planned_type = state.planned_chapter_types[chapter_type_index]
             if isinstance(planned_type, ChapterType):
-                current_chapter_type_to_send = planned_type
+                chapter_type = planned_type
             else:  # Assuming it's a string from older state or direct manipulation
-                current_chapter_type_to_send = ChapterType(str(planned_type).lower())
+                chapter_type = ChapterType(str(planned_type).lower())
 
-        content_to_stream = clean_chapter_content(
-            final_chapter_content_pydantic.content
-        )
-
-        # Start image generation for new chapters
+    content_to_stream = clean_chapter_content(chapter_content.content)
+    if not is_resumption:
         try:
             image_tasks = await start_image_generation_tasks(
-                current_chapter_number_to_send,
-                current_chapter_type_to_send,
-                final_chapter_content_pydantic,
+                chapter_number,
+                chapter_type,
+                chapter_content,
                 state,
             )
             logger.info(
-                f"Started {len(image_tasks)} image generation tasks for chapter {current_chapter_number_to_send}"
+                f"Started {len(image_tasks)} image generation tasks for chapter {chapter_number}"
             )
         except Exception as e:
             logger.error(
@@ -349,21 +273,22 @@ async def stream_chapter_content(
     # Send complete chapter data BEFORE streaming to update chapter number immediately
     await send_chapter_data(
         content_to_stream,
-        final_chapter_content_pydantic,
-        current_chapter_type_to_send,
-        current_chapter_number_to_send,
-        final_sampled_question_as_dict,
+        chapter_content,
+        chapter_type,
+        chapter_number,
+        question,
         state,
         websocket,
+        replay=is_resumption,
     )
 
     # For ch>=2 hero illustrations, deliver chapter_image_update as soon as Gemini
     # completes (even mid-stream) instead of waiting behind word-by-word streaming.
-    if not is_resumption and current_chapter_number_to_send >= 2 and image_tasks:
+    if not is_resumption and chapter_number >= 2 and image_tasks:
         image_delivery_task = asyncio.create_task(
             process_image_tasks(
                 image_tasks,
-                current_chapter_number_to_send,
+                chapter_number,
                 websocket,
                 send_lock=ws_send_lock,
             )
@@ -387,7 +312,7 @@ async def stream_chapter_content(
                 "type": "choices",
                 "choices": [
                     {"text": choice.text, "id": str(choice.next_chapter)}
-                    for choice in final_chapter_content_pydantic.choices
+                    for choice in chapter_content.choices
                 ],
             },
             send_lock=ws_send_lock if image_delivery_task is not None else None,
@@ -412,35 +337,30 @@ async def stream_chapter_content(
             if image_delivery_task is not None:
                 await image_delivery_task
                 logger.info(
-                    f"Processed image tasks for chapter {current_chapter_number_to_send}"
+                    f"Processed image tasks for chapter {chapter_number}"
                 )
             elif image_tasks:
                 await process_image_tasks(
-                    image_tasks, current_chapter_number_to_send, websocket
+                    image_tasks, chapter_number, websocket
                 )
                 logger.info(
-                    f"Processed image tasks for chapter {current_chapter_number_to_send}"
+                    f"Processed image tasks for chapter {chapter_number}"
                 )
             else:
                 logger.warning(
-                    f"No image tasks available for chapter {current_chapter_number_to_send} (non-resumption), using fallback image"
+                    f"No image tasks available for chapter {chapter_number} (non-resumption), using fallback image"
                 )
                 await send_fallback_image(
-                    state, current_chapter_number_to_send, websocket
+                    state, chapter_number, websocket
                 )
         except Exception as e:
             logger.error(f"Error processing image tasks: {str(e)}", exc_info=True)
-            await send_fallback_image(state, current_chapter_number_to_send, websocket)
-    elif is_resumption:
-        logger.info(
-            f"Image processing skipped for resumed chapter {current_chapter_number_to_send}."
-        )
-        # Optionally, send a message or ensure client handles no new image for resumed chapter
+            await send_fallback_image(state, chapter_number, websocket)
 
     await _record_chapter_viewed(
         state=state,
-        chapter_number=current_chapter_number_to_send,
-        chapter_type=current_chapter_type_to_send,
+        chapter_number=chapter_number,
+        chapter_type=chapter_type,
         adventure_id=adventure_id,
         story_category=story_category,
         lesson_topic=lesson_topic,
@@ -609,51 +529,7 @@ async def stream_summary_content(summary_content: str, websocket: WebSocket) -> 
 
 async def stream_conclusion_content(content: str, websocket: WebSocket) -> None:
     """Stream conclusion chapter content to the client."""
-    paragraphs = [p.strip() for p in content.split("\n\n") if p.strip()]
-
-    # Check for dialogue patterns that might be affected by streaming
-    for i, paragraph in enumerate(paragraphs):
-        # Check if this paragraph starts with a dialogue verb that might indicate a missing character name
-        if i == 0 and re.match(
-            r"^(chirped|said|whispered|shouted|called|murmured|exclaimed|replied|asked|answered|responded)\b",
-            paragraph,
-        ):
-            logger.warning(
-                "Detected conclusion chapter starting with dialogue verb - possible missing character name"
-            )
-            # We'll log this but continue processing normally
-
-        # Check if paragraph starts with dialogue (quotation mark)
-        if paragraph.strip().startswith('"'):
-            # For paragraphs starting with dialogue, handle differently to preserve opening quotes
-            words = paragraph.split()
-            if len(words) > 0:
-                # Find the first word with the quotation mark
-                first_word = words[0]
-
-                # Send the first word with its quotation mark intact
-                await websocket.send_text(first_word + " ")
-                await asyncio.sleep(WORD_DELAY)
-
-                # Then stream the rest of the words normally
-                for i in range(1, len(words), WORD_BATCH_SIZE):
-                    batch = " ".join(words[i : i + WORD_BATCH_SIZE])
-                    await websocket.send_text(batch + " ")
-                    await asyncio.sleep(WORD_DELAY)
-            else:
-                # Fallback if splitting doesn't work as expected
-                await websocket.send_text(paragraph)
-                await asyncio.sleep(PARAGRAPH_DELAY)
-        else:
-            # For non-dialogue paragraphs, stream normally word by word
-            words = paragraph.split()
-            for i in range(0, len(words), WORD_BATCH_SIZE):
-                batch = " ".join(words[i : i + WORD_BATCH_SIZE])
-                await websocket.send_text(batch + " ")
-                await asyncio.sleep(WORD_DELAY)
-
-        await websocket.send_text("\n\n")
-        await asyncio.sleep(PARAGRAPH_DELAY)
+    await stream_text_content(content, websocket)
 
 
 async def stream_text_content(
@@ -665,44 +541,25 @@ async def stream_text_content(
     """Stream chapter content word by word to the client."""
     paragraphs = [p.strip() for p in content.split("\n\n") if p.strip()]
 
-    # Check for dialogue patterns that might be affected by streaming
-    for i, paragraph in enumerate(paragraphs):
-        # Check if this paragraph starts with a dialogue verb that might indicate a missing character name
-        if i == 0 and re.match(
-            r"^(chirped|said|whispered|shouted|called|murmured|exclaimed|replied|asked|answered|responded)\b",
-            paragraph,
-        ):
-            logger.warning(
-                "Detected paragraph starting with dialogue verb - possible missing character name"
-            )
-            # We'll log this but continue processing normally
+    if paragraphs and re.match(
+        r"^(chirped|said|whispered|shouted|called|murmured|exclaimed|replied|asked|answered|responded)\b",
+        paragraphs[0],
+    ):
+        logger.warning(
+            "Detected paragraph starting with dialogue verb - possible missing character name"
+        )
 
-        # Check if paragraph starts with dialogue (quotation mark)
-        if paragraph.strip().startswith('"'):
-            # For paragraphs starting with dialogue, handle differently to preserve opening quotes
-            words = paragraph.split()
-            if len(words) > 0:
-                # Find the first word with the quotation mark
-                first_word = words[0]
-
-                # Send the first word with its quotation mark intact
-                await _send_text_locked(websocket, first_word + " ", send_lock)
-                await asyncio.sleep(WORD_DELAY)
-
-                # Then stream the rest of the words normally
-                for word in words[1:]:
-                    await _send_text_locked(websocket, word + " ", send_lock)
-                    await asyncio.sleep(WORD_DELAY)
+    for paragraph in paragraphs:
+        for word in paragraph.split():
+            # A compact JSON object in prose could otherwise impersonate a control.
+            text = word + " "
+            if word.startswith("{") and word.endswith("}") and ":" in word:
+                await _send_json_locked(
+                    websocket, {"type": "story", "content": text}, send_lock
+                )
             else:
-                # Fallback if splitting doesn't work as expected
-                await _send_text_locked(websocket, paragraph, send_lock)
-                await asyncio.sleep(PARAGRAPH_DELAY)
-        else:
-            # For non-dialogue paragraphs, stream normally word by word
-            words = paragraph.split()
-            for word in words:
-                await _send_text_locked(websocket, word + " ", send_lock)
-                await asyncio.sleep(WORD_DELAY)
+                await _send_text_locked(websocket, text, send_lock)
+            await asyncio.sleep(WORD_DELAY)
 
         await _send_text_locked(websocket, "\n\n", send_lock)
         await asyncio.sleep(PARAGRAPH_DELAY)
@@ -934,11 +791,14 @@ async def send_chapter_data(
     sampled_question: Optional[Dict[str, Any]],
     state: AdventureState,
     websocket: WebSocket,
+    *,
+    replay: bool = False,
 ) -> None:
     """Send complete chapter data to the client."""
     # Use the actual chapter number being streamed for UI display
     chapter_data = {
         "type": "chapter_update",
+        "replay": replay,
         "current_chapter": chapter_number,
         "total_chapters": state.story_length,
         "state": {

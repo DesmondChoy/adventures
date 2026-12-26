@@ -179,4 +179,18 @@ test('a quick save retry keeps the reader busy while the first chapter is genera
   await page.clock.runFor(500);
   await expect(page.locator('#loaderOverlay')).toBeVisible();
   await expect(page.locator('.loader-step.active')).toHaveText('Crafting Story');
+
+  await expect(page.locator('#loadingPhrase')).toHaveText(/\S/);
+  const retry = page.locator('#loaderRetryBtn');
+  await page.clock.fastForward(60_000);
+  await expect(page.locator('#loadingPhrase')).toBeVisible();
+  await expect(retry).toBeHidden();
+
+  await page.clock.fastForward(30_000);
+  await expect(page.locator('#loaderError')).toContainText('taking longer than expected');
+  await retry.click();
+  await page.clock.runFor(1200);
+  expect((await requests(page)).sockets).toBe(2);
+  await expect(retry).toBeHidden();
+  await expect(page.locator('.loader-progress')).toHaveCSS('opacity', '1');
 });

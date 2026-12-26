@@ -130,6 +130,7 @@ async def send_story_complete(
 
     await websocket.send_json({
         "type": "chapter_update",
+        "replay": is_resumption and not already_streamed,
         "current_chapter": final_chapter.chapter_number,
         "total_chapters": state.story_length
     })

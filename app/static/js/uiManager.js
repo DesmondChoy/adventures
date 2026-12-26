@@ -189,7 +189,7 @@ export function maybeDisplayChoices(choices, { chapter } = {}) {
         return;
     }
 
-    softHold.pendingChoices = choices;
+    softHold.pendingChoices = { choices, socket: window.appState?.storyWebSocket };
     softHold.choicesReceivedAtMs = performance.now();
     armSoftHoldTimeout();
     logSoftHold('choices_buffered', {
@@ -227,7 +227,7 @@ export function releaseChapterImageSoftHold({ reason } = {}) {
     softHold.imageArrived = reason === 'image' ? true : softHold.imageArrived;
 
     if (pending != null) {
-        displayChoices(pending);
+        displayChoices(pending.choices, pending.socket);
     }
 
     if (reason === 'timeout') {
@@ -809,7 +809,7 @@ function clearChapterTransitionContent(data) {
 
     // The server sends chapter_update before streaming a new chapter. Clear the
     // buffer in this module instance so old text cannot prefix the next stream.
-    if (Number.isInteger(incomingChapter) && displayedChapter === incomingChapter) {
+    if (!data.replay && Number.isInteger(incomingChapter) && displayedChapter === incomingChapter) {
         return;
     }
 
@@ -1174,8 +1174,6 @@ export function addParagraphListeners() {
 }
 
 export function appendStoryText(text) {
-    const storyContent = document.getElementById('storyContent');
-    
     // Hide only an older chapter's image. A valid image can arrive before the
     // first story chunk and must not be discarded.
     if (streamBuffer === '' && displayedImageChapter < minExpectedImageChapter) {
@@ -1190,88 +1188,21 @@ export function appendStoryText(text) {
         .replace(/&lt;/g, '<')
         .replace(/&gt;/g, '>');
 
-    // Check if this is the first chunk of text and it starts with a dialogue verb
-    // This indicates we might have lost a character name and opening quote
-    if (streamBuffer === '' && /^(chirped|said|whispered|shouted|called|murmured|exclaimed|replied|asked|answered|responded)/.test(decodedText.trim())) {
-        console.warn('Detected text starting with dialogue verb - possible missing character name');
-        // If we're starting with a dialogue verb, it's likely we lost the character name
-        // We'll log this but continue processing normally
-    }
-
-    // Special handling for dialogue text at the beginning of paragraphs
-    let textToAdd = decodedText;
-
-    // If this is the first chunk of a paragraph and it starts with a quotation mark
-    // make sure we preserve it properly
-    if (streamBuffer === '' && decodedText.trim().startsWith('"')) {
-        // Ensure the quotation mark is preserved
-        textToAdd = decodedText;
-    }
-
-    // Check if we're starting a new paragraph after a double newline
-    if (streamBuffer.endsWith('\n\n') && decodedText.trim().startsWith('"')) {
-        // Ensure the quotation mark is preserved for new paragraphs
-        textToAdd = decodedText;
-    }
-
-    // Normalize special characters while preserving opening quotes and character names
-    const normalizedText = textToAdd
+    const normalizedText = decodedText
         .replace(/[\u2018\u2019]/g, "'")
         .replace(/[\u201C\u201D]/g, '"')
         .replace(/\u2014/g, '--')
         .replace(/\u2013/g, '-')
         .replace(/\u2026/g, '...');
 
-    // Add text to buffer and immediately display
+    const previousLength = streamBuffer.length;
     streamBuffer += normalizedText;
-
-    try {
-        // Convert the entire buffer to HTML while preserving line breaks
-        const htmlContent = marked.parse(streamBuffer, {
-            breaks: true,
-            gfm: true
-        });
-        const sanitizedHtmlContent = sanitizeRenderedHtml(htmlContent);
-
-        // Apply the HTML content to the story container
-        storyContent.innerHTML = sanitizedHtmlContent;
-
-        // Add drop cap to the first paragraph
-        const firstParagraph = storyContent.querySelector('p:first-child');
-        if (firstParagraph && firstParagraph.textContent.trim()) {
-            firstParagraph.classList.add('drop-cap');
-        }
-
-        // Add click listeners to paragraphs
-        addParagraphListeners();
-
-        // Additional check for dialogue formatting issues
-        if (streamBuffer.trim().startsWith('chirped') ||
-            streamBuffer.trim().startsWith('said') ||
-            streamBuffer.trim().startsWith('whispered') ||
-            streamBuffer.trim().startsWith('shouted') ||
-            streamBuffer.trim().startsWith('called') ||
-            streamBuffer.trim().startsWith('murmured') ||
-            streamBuffer.trim().startsWith('exclaimed') ||
-            streamBuffer.trim().startsWith('replied') ||
-            streamBuffer.trim().startsWith('asked') ||
-            streamBuffer.trim().startsWith('answered') ||
-            streamBuffer.trim().startsWith('responded')) {
-
-            console.warn('Story content starts with dialogue verb - possible formatting issue');
-
-            // We could potentially add a visual indicator here for the user
-            // For example, adding a small warning icon or changing the text color
-            // But for now, we'll just log the warning
-        }
-    } catch (error) {
-        console.error('Error parsing markdown:', error);
-        // Fallback to plain text if markdown parsing fails
-        storyContent.textContent = streamBuffer;
+    // Warn once, even if a dialogue verb spans multiple frames.
+    const verb = /^\s*(chirped|said|whispered|shouted|called|murmured|exclaimed|replied|asked|answered|responded)/.exec(streamBuffer);
+    if (verb && verb[0].length > previousLength) {
+        console.warn('Story content starts with dialogue verb - possible formatting issue');
     }
-
-    // Auto-scroll disabled - window stays in place during streaming
-    // window.scrollTo(0, document.body.scrollHeight);
+    renderStory();
 }
 
 export function replaceStoryContent(content) {
@@ -1283,7 +1214,10 @@ export function replaceStoryContent(content) {
 
     // Replace the entire stream buffer with the cleaned content
     streamBuffer = content;
-    
+    renderStory();
+}
+
+function renderStory() {
     const storyContent = document.getElementById('storyContent');
     
     try {
@@ -1398,7 +1332,7 @@ export function updateChapterImage(chapterNumber, imageData) {
     }, 50);
 }
 
-export async function displayChoices(choices) {
+export async function displayChoices(choices, sourceSocket = window.appState?.storyWebSocket) {
     const choicesContainer = document.getElementById('choicesContainer');
     choicesContainer.innerHTML = ''; // Clear existing choices
 
@@ -1477,55 +1411,20 @@ export async function displayChoices(choices) {
         button.appendChild(contentWrapper);
 
         button.onclick = async (e) => {
-            // Use globally-exposed makeChoice to avoid dynamic import issues
-            // Dynamic imports may create new module instances that reset window.appState
-            const storyWebSocket = window.appState?.storyWebSocket;
-
-            // If connection is not open, attempt to reconnect before proceeding
-            if (storyWebSocket?.readyState !== WebSocket.OPEN) {
-                const chapterAtClick = getDisplayedChapterNumber();
+            const socket = window.appState?.storyWebSocket;
+            if (socket?.readyState !== WebSocket.OPEN) {
                 showLoader();
                 showError('Reconnecting...');
-
                 try {
-                    // Attempt to reconnect
                     await window.appState?.wsManager?.reconnect();
-
-                    // Wait for connection to be established (with timeout)
-                    const connectionReady = await new Promise((resolve) => {
-                        const maxWait = 5000; // 5 seconds
-                        const checkInterval = 100; // Check every 100ms
-                        let elapsed = 0;
-
-                        const checkConnection = setInterval(() => {
-                            elapsed += checkInterval;
-                            const ws = window.appState?.storyWebSocket;
-                            if (ws?.readyState === WebSocket.OPEN) {
-                                clearInterval(checkConnection);
-                                resolve(true);
-                            } else if (elapsed >= maxWait) {
-                                clearInterval(checkConnection);
-                                resolve(false);
-                            }
-                        }, checkInterval);
-                    });
-
-                    if (!connectionReady) {
-                        hideLoader();
-                        showError('Connection lost. Please refresh the page.');
-                        return;
-                    }
-                    // Reconnecting can replace the buttons or advance the chapter
-                    // while its new choices are still waiting for an image.
-                    if (!button.isConnected || getDisplayedChapterNumber() !== chapterAtClick) {
-                        return;
-                    }
                 } catch (err) {
                     hideLoader();
                     showError('Connection lost. Please refresh the page.');
-                    return;
                 }
+                return;
             }
+            // An open replacement socket may still be waiting for the saved chapter.
+            if (socket !== sourceSocket || !button.isConnected) return;
 
             const allButtons = choicesContainer.querySelectorAll('button');
             allButtons.forEach(btn => {
@@ -1652,10 +1551,33 @@ export function showReaderRecovery(message, retryStart = null) {
 }
 
 // --- WebSocket Message Handler ---
-export async function handleMessage(event) {
+// Raw words can themselves be valid JSON. Only typed objects are controls.
+function parseControlFrame(frame) {
+    if (!frame.trimStart().startsWith('{')) return null;
     try {
-        const data = JSON.parse(event.data);
+        const message = JSON.parse(frame);
+        return typeof message.type === 'string' ? message : null;
+    } catch {
+        return null;
+    }
+}
 
+export async function handleMessage(event) {
+    const data = parseControlFrame(event.data);
+    if (!data) {
+        // Advance loader to Step 3 (Ready) before hiding to show full progress
+        if (currentLoaderStep < 3) {
+            setLoaderStep(3);
+            setTimeout(() => hideLoader(), 300);
+        } else {
+            hideLoader();
+        }
+        markChapterOneMilestone('chapter1_text_shown');
+        appendStoryText(event.data);
+        return;
+    }
+
+    try {
         // Handle ping/pong for keep-alive
         // Server sends ping, client responds with pong to keep connection alive
         if (data.type === 'ping') {
@@ -1831,9 +1753,6 @@ export async function handleMessage(event) {
                 scrollToChapterStart();
             }
 
-            // Hide the previous chapter's image ONLY when a new chapter starts (chapter_update)
-            // Don't hide on adventure_loaded because that's resume - backend doesn't re-send images on resume
-            // The new chapter's image will be shown when it arrives via chapter_image_update
             if (data.type === 'chapter_update') {
                 // Advance loader to Step 2 (Crafting Story) when chapter_update arrives
                 // This handles the case where WebSocket is already open between chapters
@@ -1842,19 +1761,13 @@ export async function handleMessage(event) {
                 }
                 console.log('[FEEDBACK DEBUG] chapter_update current_chapter:', data.current_chapter, 'type:', typeof data.current_chapter);
                 const incomingChapter = Number(data.current_chapter);
-                if (Number.isInteger(incomingChapter) && incomingChapter >= 2) {
-                    console.log('[IMAGE DEBUG] chapter_update: arming soft-hold + skeleton');
+                // Only the conclusion can start image generation during replay.
+                const expectsArt = !data.replay || incomingChapter === Number(data.total_chapters);
+                if (Number.isInteger(incomingChapter) && incomingChapter >= 2 && expectsArt) {
                     beginChapterImageSoftHold(incomingChapter);
                 } else {
-                    console.log('[IMAGE DEBUG] chapter_update received, hiding image container');
                     cancelChapterImageSoftHold();
-                    const imageContainer = document.getElementById('chapterImageContainer');
-                    if (imageContainer) {
-                        imageContainer.classList.add('hidden');
-                        console.log('[IMAGE DEBUG] Image container hidden');
-                    } else {
-                        console.log('[IMAGE DEBUG] Image container not found!');
-                    }
+                    hideChapterImage();
                 }
 
                 // Trigger feedback prompt when starting chapter 6 (after completing chapter 5)
@@ -1867,17 +1780,8 @@ export async function handleMessage(event) {
             // For any other message types, hide the loader as a fallback
             hideLoader();
         }
-    } catch (e) {
-        // Assume it's plain text if JSON parsing fails (raw streaming content)
-        // Advance loader to Step 3 (Ready) before hiding to show full progress
-        if (currentLoaderStep < 3) {
-            setLoaderStep(3);
-            setTimeout(() => hideLoader(), 300);
-        } else {
-            hideLoader();
-        }
-        markChapterOneMilestone('chapter1_text_shown');
-        appendStoryText(event.data);
+    } catch (error) {
+        console.error('Failed to handle WebSocket message', data.type, error);
     }
 }
 
@@ -1892,10 +1796,7 @@ export async function resetApplicationState() {
         clearTimeout(renderTimeout);
     }
     
-    // Reset adventure_id
-    if (window.appState?.wsManager) {
-        window.appState.wsManager.setAdventureId(null);
-    }
+    window.appState?.wsManager?.reset();
     
     // Reset active paragraphs
     activeParagraphs.clear();

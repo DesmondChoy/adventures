@@ -418,66 +418,21 @@ async def story_websocket(
             )
 
             if loaded_state_from_storage.chapters:
-                chapter_number_to_resume_display = (
-                    loaded_state_from_storage.current_chapter_number - 1
-                )
+                saved_chapter = loaded_state_from_storage.chapters[-1]
+                # Conclusions replay on the start handshake with Memory Lane controls.
                 if (
-                    0
-                    < chapter_number_to_resume_display
-                    <= len(loaded_state_from_storage.chapters)
+                    saved_chapter.response is None
+                    and saved_chapter.chapter_type != ChapterType.CONCLUSION
                 ):
-                    chapter_to_display_data = loaded_state_from_storage.chapters[
-                        chapter_number_to_resume_display - 1
-                    ]
-                    if (
-                        chapter_to_display_data.response is None
-                        and chapter_to_display_data.chapter_type
-                        != ChapterType.CONCLUSION
-                    ):
-                        logger.info(
-                            f"Resuming adventure: Re-sending content for Chapter {chapter_to_display_data.chapter_number}"
-                        )
-                        resumption_content_dict = (
-                            chapter_to_display_data.chapter_content.model_dump(mode='json')
-                            if chapter_to_display_data.chapter_content
-                            else {
-                                "content": chapter_to_display_data.content,
-                                "choices": [
-                                    c.model_dump(mode='json')
-                                    for c in chapter_to_display_data.choices or []
-                                ],
-                            }
-                        )
-                        resumption_question_dict = (
-                            chapter_to_display_data.question
-                            if chapter_to_display_data.question
-                            else None
-                        )
-                        if resumption_content_dict:
-                            await stream_chapter_content(
-                                websocket=websocket,
-                                state=loaded_state_from_storage,
-                                adventure_id=connection_data.get("adventure_id"),
-                                story_category=story_category,
-                                lesson_topic=lesson_topic,
-                                connection_data=connection_data,
-                                is_resumption=True,
-                                resumption_chapter_content_dict=resumption_content_dict,
-                                resumption_sampled_question_dict=resumption_question_dict,
-                                resumption_chapter_number=chapter_to_display_data.chapter_number,
-                                resumption_chapter_type=chapter_to_display_data.chapter_type,
-                            )
-                        else:
-                            logger.warning(
-                                f"Could not prepare resumption_content_dict for chapter {chapter_to_display_data.chapter_number}."
-                            )
-                    else:
-                        logger.info(
-                            f"Chapter {chapter_to_display_data.chapter_number} (to resume) already has a response or is a conclusion."
-                        )
-                else:
-                    logger.warning(
-                        f"Calculated chapter_number_to_resume_display ({chapter_number_to_resume_display}) is out of bounds."
+                    await stream_chapter_content(
+                        websocket=websocket,
+                        state=loaded_state_from_storage,
+                        adventure_id=connection_data.get("adventure_id"),
+                        story_category=story_category,
+                        lesson_topic=lesson_topic,
+                        connection_data=connection_data,
+                        is_resumption=True,
+                        saved_chapter=saved_chapter,
                     )
             else:
                 logger.info("Resuming a saved start before Chapter 1")

@@ -335,6 +335,14 @@ concurrent-connection limit per client IP.
 To continue an existing adventure, connect with `resume_adventure_id` and
 send choices over the WebSocket. The server saves the resulting progress.
 
+A saved chapter starts with `chapter_update` carrying `replay: true`. The reader
+clears previous text and choices even when the chapter number is unchanged.
+Only the conclusion can generate a new illustration during replay. A progress
+update after a streamed ending keeps the ending in place. The reader treats
+JSON objects with a string `type` as messages and other text frames as prose.
+The server wraps words resembling JSON objects in a `story` message so the
+reader can display literal control examples safely.
+
 ### Saving and retrying an adventure
 
 The reader sends each choice with `id`, `text` and `chapter_number`. The server

@@ -1,5 +1,7 @@
 import asyncio
+import json
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -329,6 +331,109 @@ async def test_failed_resume_read_cannot_start_a_replacement(
     assert [m.get("code") for m in websocket.json_messages] == ["resume_failed"]
     websocket.close.assert_awaited_once_with(code=1000)
     storage.store_state.assert_not_awaited()
+
+
+async def _replay_saved_chapter(monkeypatch, saved):
+    storage = AsyncMock()
+    storage.get_adventure_record.return_value = {"state_data": saved}
+    monkeypatch.setattr(websocket_router, "StateStorageService", lambda: storage)
+    monkeypatch.setattr(websocket_router, "TelemetryService", object)
+    monkeypatch.setattr(stream_handler, "get_telemetry_service", _TelemetryRecorder)
+    monkeypatch.setattr(stream_handler, "WORD_DELAY", 0)
+    monkeypatch.setattr(stream_handler, "PARAGRAPH_DELAY", 0)
+    frames = []
+    websocket = _DummyWebSocket()
+    websocket.send_json = websocket.send_text = AsyncMock(side_effect=frames.append)
+    await websocket_router.story_websocket(
+        websocket, "forest", "maps", "guest", None, None,
+        "11111111-1111-4111-8111-111111111111",
+    )
+    storage.store_state.assert_not_awaited()
+    return frames
+
+
+async def test_browser_replay_fixture_matches_saved_chapter(monkeypatch):
+    prose = 'Find 42 stars and say "hello" aloud.\n\nTry true false null [] {} today.\n\nPrint {"type":"ping"} here.'
+    saved = _build_state([
+        _chapter(1, ChapterType.STORY, "Begin.", choices=_story_choices()),
+        _chapter(2, ChapterType.STORY, prose, choices=_story_choices()),
+    ]).model_dump(mode="json")
+    frames = await _replay_saved_chapter(monkeypatch, saved)
+    fixture = Path(__file__).parent / "playwright" / "fixtures" / "replay.json"
+    assert frames == json.loads(fixture.read_text())
+
+
+async def test_replay_repairs_old_story_without_chapter_content(monkeypatch):
+    saved = _build_state([
+        _chapter(1, ChapterType.STORY, "Begin.", choices=_story_choices())
+    ]).model_dump(mode="json")
+    del saved["chapters"][0]["chapter_content"]
+    frames = await _replay_saved_chapter(monkeypatch, saved)
+    assert frames[1]["replay"] is True
+    assert frames[2:-2] == ["Begin. ", "\n\n"]
+    assert frames[-2] == {
+        "type": "choices",
+        "choices": [
+            {"text": f"Option {i + 1}", "id": f"chapter_1_{i}"} for i in range(3)
+        ],
+    }
+
+
+async def test_replay_preserves_lesson_question(monkeypatch):
+    lesson = _chapter(1, ChapterType.LESSON, "Pick a path.", choices=_story_choices())
+    lesson.question = {"question": "Which path?", "answers": [{"text": "Path 1"}]}
+    saved = _build_state([lesson]).model_dump(mode="json")
+    frames = await _replay_saved_chapter(monkeypatch, saved)
+    assert frames[1]["state"]["current_chapter"]["question"] == lesson.question
+
+
+async def test_replay_skips_answered_chapter(monkeypatch):
+    saved = _build_state([
+        _chapter(1, ChapterType.STORY, "Begin.", choices=_story_choices())
+    ]).model_dump(mode="json")
+    saved["chapters"][0]["response"] = {"chosen_path": "path_1", "choice_text": "Path 1"}
+    frames = await _replay_saved_chapter(monkeypatch, saved)
+    assert [frame["type"] for frame in frames] == ["adventure_loaded"]
+
+
+async def test_replay_missing_chapter_reports_error():
+    websocket = _DummyWebSocket()
+    await stream_handler.stream_chapter_content(
+        websocket, _build_state([]), is_resumption=True
+    )
+    assert websocket.json_messages == [
+        {"type": "error", "message": "Failed to resume chapter: critical data missing."}
+    ]
+    assert websocket.text_messages == []
+
+
+@pytest.mark.parametrize("conclusion", [False, True])
+async def test_text_frames_spacing_and_delays(monkeypatch, conclusion):
+    events = []
+    lock = asyncio.Lock()
+
+    async def record_frame(frame):
+        assert lock.locked() == (not conclusion)
+        events.append(frame)
+
+    async def record_delay(delay):
+        assert not lock.locked()
+        events.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_delay)
+    websocket = SimpleNamespace(send_text=record_frame)
+    prose = '  "Hello"  there!\n\n  \n\n"Bye."\n\nEnd.  '
+    if conclusion:
+        await stream_handler.stream_conclusion_content(prose, websocket)
+    else:
+        await stream_handler.stream_text_content(prose, websocket, send_lock=lock)
+    word = stream_handler.WORD_DELAY
+    paragraph = stream_handler.PARAGRAPH_DELAY
+    assert events == [
+        '"Hello" ', word, "there! ", word, "\n\n", paragraph,
+        '"Bye." ', word, "\n\n", paragraph,
+        "End. ", word, "\n\n", paragraph,
+    ]
 
 
 async def test_specific_resume_of_saved_start_generates_first_chapter_once(monkeypatch):
@@ -678,7 +783,9 @@ async def test_already_streamed_chapter_runs_post_stream_flow(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replay", [False, True])
 async def test_story_complete_logs_conclusion_view(
+    replay: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chapters = [
@@ -710,15 +817,17 @@ async def test_story_complete_logs_conclusion_view(
         AsyncMock(return_value=[]),
     )
 
+    monkeypatch.setattr(stream_handler, "WORD_DELAY", 0)
+    monkeypatch.setattr(stream_handler, "PARAGRAPH_DELAY", 0)
     connection_data = {"adventure_id": adventure_id, "user_id": None}
     await websocket_core.send_story_complete(
         websocket=websocket,
         state=state,
         connection_data=connection_data,
-        already_streamed=True,
+        already_streamed=not replay,
         story_category="forest",
         lesson_topic="maps",
-        is_resumption=False,
+        is_resumption=replay,
     )
 
     record_chapter_viewed.assert_awaited_once_with(
@@ -729,12 +838,14 @@ async def test_story_complete_logs_conclusion_view(
         story_category="forest",
         lesson_topic="maps",
         connection_data=connection_data,
-        is_resumption=False,
+        is_resumption=replay,
     )
-    assert any(
-        message["type"] == "story_complete"
-        for message in websocket.json_messages
-    )
+    assert [frame["type"] for frame in websocket.json_messages] == [
+        "chapter_update", "story_complete",
+    ]
+    assert websocket.json_messages[0]["replay"] is replay
+    assert bool(websocket.text_messages) is replay
+    image_generator.start_image_generation_tasks.assert_awaited_once()
 
 
 @pytest.mark.asyncio

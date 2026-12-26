@@ -6,11 +6,16 @@ export class WebSocketManager {
     constructor(authManager) {
         this.authManager = authManager;
         this.stateManager = new AdventureStateManager();
-        this.connection = null;
-        this.reconnectAttempts = 0;
         this.maxReconnectAttempts = 5;
         this.baseDelayMs = 1000;
         this.maxDelayMs = 30000;
+        this.reset();
+    }
+
+    reset() {
+        this.connection = null;
+        this.reconnectAttempts = 0;
+        this.pendingReconnect = null;
         this.adventureId = null;
         this.adventureIdToResume = null;
         this.pendingStart = null;
@@ -65,12 +70,6 @@ export class WebSocketManager {
         return this.adventureId;
     }
 
-    async handleDisconnect() {
-        if (this.connection?.readyState === WebSocket.CLOSED) {
-            await this.reconnect();
-        }
-    }
-
     calculateBackoff() {
         return Math.min(
             this.baseDelayMs * Math.pow(2, this.reconnectAttempts),
@@ -78,26 +77,40 @@ export class WebSocketManager {
         );
     }
 
-    async reconnect() {
-        if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-            const { appendStoryText } = await import('./uiManager.js');
-            appendStoryText('\n\nUnable to reconnect after multiple attempts. Please refresh the page.');
-            return;
-        }
+    reconnect() {
+        const connection = this.connection;
+        if (this.pendingReconnect) return this.pendingReconnect;
+        if (!connection || connection.readyState === WebSocket.CONNECTING || this.pendingStart?.failed) return;
 
-        const savedState = this.stateManager.loadState();
-        if (!savedState && !this.adventureIdToResume) {
-            const { appendStoryText } = await import('./uiManager.js');
-            appendStoryText('\n\nUnable to recover story state. Please refresh the page.');
+        // An unclean close, a choice and a loader retry can all land in one backoff.
+        const attempt = this.reconnectAfterDelay(connection).finally(() => {
+            if (this.pendingReconnect === attempt) this.pendingReconnect = null;
+        });
+        this.pendingReconnect = attempt;
+        return attempt;
+    }
+
+    async reconnectAfterDelay(connection) {
+        const exhausted = this.reconnectAttempts >= this.maxReconnectAttempts;
+        if (exhausted || (!this.adventureIdToResume && !this.stateManager.loadState())) {
+            const { hideLoader, showReaderRecovery } = await import('./uiManager.js');
+            if (this.connection !== connection) return;
+            hideLoader();
+            showReaderRecovery(exhausted
+                ? 'Unable to reconnect after multiple attempts. Return home to check your saved progress.'
+                : 'Unable to recover story state. Return home to check your saved progress.');
             return;
         }
 
         const delay = this.calculateBackoff();
         await new Promise(resolve => setTimeout(resolve, delay));
+        if (this.connection !== connection || this.pendingStart?.failed) return;
 
         const websocketUrl = this.getWebSocketUrl();
         try {
             this.connection = new WebSocket(websocketUrl);
+            // A loader timeout may replace an open but unresponsive socket.
+            connection.close();
             if (window.appState) {
                 window.appState.storyWebSocket = this.connection;
             }
@@ -111,6 +124,7 @@ export class WebSocketManager {
     }
 
     setupConnectionHandlers() {
+        this.pendingReconnect = null;
         const savedState = this.stateManager.loadState();
         const connection = this.connection;
         this.pendingStart = null;
@@ -118,12 +132,11 @@ export class WebSocketManager {
         const stateModulePromise = import('./stateManager.js');
 
         connection.onopen = async () => {
-            this.reconnectAttempts = 0;
-
             try {
                 const uiModule = await uiModulePromise;
                 const { manageState } = await stateModulePromise;
-                if (this.connection !== connection) return;
+                if (this.connection !== connection || connection.readyState !== WebSocket.OPEN) return;
+                this.reconnectAttempts = 0;
                 const loaderFns = window.loaderFunctions || {};
                 const setLoaderStep = uiModule.setLoaderStep || loaderFns.setLoaderStep || (() => {});
 
@@ -151,6 +164,7 @@ export class WebSocketManager {
             } catch (error) {
                 console.error('WebSocket open handler failed:', error);
                 const uiModule = await uiModulePromise.catch(() => ({}));
+                if (this.connection !== connection) return;
                 const loaderFns = window.loaderFunctions || {};
                 const showLoaderError = uiModule.showLoaderError || loaderFns.showLoaderError || (() => {});
                 showLoaderError('Unable to start the adventure. Please try again.');
@@ -161,16 +175,17 @@ export class WebSocketManager {
             if (this.connection !== connection) return;
             if (this.pendingStart?.failed) {
                 // A reconnect would use a new creation ID after an ambiguous save.
-                this.pendingStart = null;
                 const uiModule = await uiModulePromise;
+                if (this.connection !== connection) return;
                 uiModule.showReaderRecovery('The connection closed. Return home to check your saved progress.');
                 return;
             }
             if (!event.wasClean) {
                 console.error('WebSocket connection died unexpectedly. Code:', event.code, 'Reason:', event.reason);
-                this.handleDisconnect();
+                this.reconnect();
             } else {
                 const uiModule = await uiModulePromise.catch(() => ({}));
+                if (this.connection !== connection) return;
                 const hideLoader = uiModule.hideLoader || (() => {});
                 hideLoader();
             }
@@ -180,6 +195,7 @@ export class WebSocketManager {
             if (this.connection !== connection || this.pendingStart?.failed) return;
             console.error('WebSocket Error: ', error);
             const uiModule = await uiModulePromise.catch(() => ({}));
+            if (this.connection !== connection || this.pendingStart?.failed) return;
             const loaderFns = window.loaderFunctions || {};
             const showLoaderError = uiModule.showLoaderError || loaderFns.showLoaderError || (() => {});
             showLoaderError('Unable to connect. Please check your internet connection.');
